@@ -21,4 +21,5 @@ import "konnectivity-client/proto/client/client.proto";
 service AgentService {
   // Agent Identifier?
   rpc Connect(stream Packet) returns (stream Packet) {}
+  rpc ConnectData(stream Data) returns (stream Data) {}
 }

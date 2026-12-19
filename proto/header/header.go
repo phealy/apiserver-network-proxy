@@ -23,6 +23,9 @@ import (
 )
 
 const (
+	FlowProtocol     = "konnectivity-flow-protocol"
+	DualCredit       = "adaptive-dual-credit-v1"
+	TunnelID         = "konnectivity-tunnel-id"
 	ServerCount      = "serverCount"
 	ServerID         = "serverID"
 	AgentID          = "agentID"

@@ -35,7 +35,9 @@ import (
 	"google.golang.org/grpc/metadata"
 	"k8s.io/klog/v2"
 
+	commonmetrics "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/pkg/common/metrics"
 	"sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client"
+	"sigs.k8s.io/apiserver-network-proxy/pkg/dualcredit"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server/metrics"
 	"sigs.k8s.io/apiserver-network-proxy/proto/header"
 )
@@ -295,6 +297,7 @@ type httpConnectStream struct {
 	// readBuf is scratch space for reading the hijacked connection. It is only
 	// touched by Recv, which Frontend serializes.
 	readBuf *[]byte
+	dual    *dualcredit.Tunnel
 }
 
 var _ ProxyStream = &httpConnectStream{}
@@ -330,7 +333,6 @@ func newHTTPConnectStream(r *http.Request, conn net.Conn, bufrw *bufio.ReadWrite
 		closed:     make(chan struct{}),
 		writeCh:    writeCh,
 		writerDone: writerDone,
-		readBuf:    bufferPool.Get().(*[]byte),
 	}
 }
 
@@ -361,6 +363,23 @@ func (h *httpConnectStream) Recv() (*client.Packet, error) {
 		return nil, io.EOF
 	}
 
+	if h.dual != nil {
+		// Don't queue copies ahead of the single staged read.
+		err := h.dual.CopyFrom(h.ctx, h.connectID, h.conn, func(buf []byte) (int, error) {
+			n, err := h.bufrw.Read(buf)
+			if n > 0 {
+				metrics.Metrics.ObservePacket(commonmetrics.SegmentFromClient, client.PacketType_DATA)
+			}
+			return n, err
+		})
+		if h.isClosed() {
+			return nil, io.EOF
+		}
+		return nil, err
+	}
+	if h.readBuf == nil {
+		h.readBuf = bufferPool.Get().(*[]byte)
+	}
 	buf := *h.readBuf
 	for {
 		n, err := h.bufrw.Read(buf)
@@ -504,7 +523,9 @@ func (h *httpConnectStream) Close() error {
 // called once no one is reading the stream any more.
 func (h *httpConnectStream) release() {
 	h.close()
-	bufferPool.Put(h.readBuf)
+	if h.readBuf != nil {
+		bufferPool.Put(h.readBuf)
+	}
 }
 
 // mapDialErrorToHTTPStatus maps common TCP/network error strings to appropriate HTTP status codes

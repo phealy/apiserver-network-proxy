@@ -53,7 +53,6 @@ type serverConn struct {
 	server      *ProxyServer
 	backend     *Backend
 	dialID      int64
-	agentID     string
 	dialAddress string
 
 	// ctx is cancelled by Close. It ends writes in progress, aborts their
@@ -106,7 +105,6 @@ func newServerConn(server *ProxyServer, backend *Backend, dialID int64, dialAddr
 		server:      server,
 		backend:     backend,
 		dialID:      dialID,
-		agentID:     backend.GetAgentID(),
 		dialAddress: dialAddress,
 		ctx:         ctx,
 		cancel:      cancel,
@@ -236,6 +234,9 @@ func (sc *serverConn) Read(b []byte) (n int, err error) {
 			sc.rdata = sc.rdata[n:]
 			if len(sc.rdata) == 0 {
 				sc.rdata = nil
+				if sc.backend != nil && sc.backend.flow != nil {
+					sc.cond.Broadcast()
+				}
 			}
 			return n, nil
 		}
@@ -263,6 +264,9 @@ func (sc *serverConn) Read(b []byte) (n int, err error) {
 // Write sends b to the agent in DATA packets of at most
 // maxConnDataPacketSize bytes.
 func (sc *serverConn) Write(b []byte) (n int, err error) {
+	if sc.backend != nil && sc.backend.flow != nil {
+		return sc.writeDualCredit(b)
+	}
 	for n < len(b) {
 		chunk := b[n:min(len(b), n+maxConnDataPacketSize)]
 		if err := sc.writePacket(chunk); err != nil {
@@ -389,11 +393,15 @@ func (sc *serverConn) Close() error {
 			sc.server.PendingDial.Remove(sc.dialID)
 			return
 		}
-		if sc.server.removeEstablished(sc.agentID, connID) == nil {
+		if sc.server.removeEstablished(sc.backend.connectionKey(), connID) == nil {
 			// The agent or the agent connection already closed it.
 			return
 		}
 		metrics.Metrics.ObserveEstablishedConnectionsClosed(metrics.ConnectionClosedFrontendClose, 1)
+		if sc.backend.flow != nil {
+			go sc.backend.finishUpload(connID)
+			return
+		}
 		sc.backend.queueSend(newCloseRequestPacket(connID))
 	})
 	return nil

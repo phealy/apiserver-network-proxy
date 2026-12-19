@@ -381,3 +381,14 @@ func TestTLSGroupsFlag(t *testing.T) {
 		t.Errorf("unexpected validation error for an empty --tls-groups: %v", err)
 	}
 }
+
+func TestDualCreditFlags(t *testing.T) {
+	opts := NewProxyRunOptions()
+	flags := opts.Flags()
+	if assert.NoError(t, flags.Parse(nil)) {
+		assert.NotNil(t, opts.DualCredit.Budget())
+	}
+	if assert.NoError(t, flags.Parse([]string{"--credit-based-transport=false"})) {
+		assert.Nil(t, opts.DualCredit.Budget())
+	}
+}

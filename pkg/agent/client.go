@@ -38,6 +38,7 @@ import (
 	commonmetrics "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/pkg/common/metrics"
 	"sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/agent/metrics"
+	"sigs.k8s.io/apiserver-network-proxy/pkg/dualcredit"
 	"sigs.k8s.io/apiserver-network-proxy/proto/agent"
 	"sigs.k8s.io/apiserver-network-proxy/proto/header"
 )
@@ -136,6 +137,7 @@ func newConnectionManager() *connectionManager {
 // a stream connection from which it sends and receives network traffic.
 type Client struct {
 	nextConnID int64
+	flow       *dualcredit.Tunnel
 
 	connManager *connectionManager
 
@@ -210,6 +212,9 @@ func (a *Client) Connect() (int, error) {
 			return 0, err
 		}
 	}
+	if a.cs != nil && a.cs.dualCreditBudget != nil {
+		ctx = metadata.AppendToOutgoingContext(ctx, header.FlowProtocol, header.DualCredit)
+	}
 	stream, err := agent.NewAgentServiceClient(conn).Connect(ctx)
 	if err != nil {
 		conn.Close() /* #nosec G104 */
@@ -238,6 +243,10 @@ func (a *Client) Connect() (int, error) {
 	a.conn = conn
 	a.stream = stream
 	a.serverID = serverID
+	if err := a.pair(ctx); err != nil {
+		conn.Close()
+		return 0, err
+	}
 	klog.V(2).InfoS("Connect to server", "serverID", serverID)
 	return serverCount, nil
 }
@@ -343,6 +352,10 @@ func (a *Client) initializeAuthContext(ctx context.Context) (context.Context, er
 // streaming data and close the connection.
 func (a *Client) Serve() {
 	defer a.cs.removeClient(a)
+	if a.flow != nil {
+		defer a.flow.Close()
+		go a.flow.Run()
+	}
 	defer func() {
 		// close all of conns with remote when Client exits
 		for _, eConn := range a.connManager.List() {
@@ -395,6 +408,12 @@ func (a *Client) Serve() {
 		}
 
 		klog.V(5).InfoS("[tracing] recv packet", "type", pkt.Type)
+		if a.flow != nil {
+			if !a.dualCreditControl(pkt) {
+				return
+			}
+			continue
+		}
 		switch pkt.Type {
 		case client.PacketType_DIAL_REQ:
 			dialReq := pkt.GetDialRequest()

@@ -252,3 +252,14 @@ func TestValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestDualCreditFlags(t *testing.T) {
+	opts := NewGrpcProxyAgentOptions()
+	flags := opts.Flags()
+	if assert.NoError(t, flags.Parse(nil)) {
+		assert.NotNil(t, opts.DualCredit.Budget())
+	}
+	if assert.NoError(t, flags.Parse([]string{"--credit-based-transport=false"})) {
+		assert.Nil(t, opts.DualCredit.Budget())
+	}
+}

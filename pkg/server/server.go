@@ -40,6 +40,7 @@ import (
 
 	commonmetrics "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/pkg/common/metrics"
 	"sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client"
+	"sigs.k8s.io/apiserver-network-proxy/pkg/dualcredit"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server/metrics"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server/proxystrategies"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/util"
@@ -232,6 +233,9 @@ func (pm *PendingDialManager) removeForStream(streamUID string) []*ProxyClientCo
 
 // ProxyServer
 type ProxyServer struct {
+	DualCreditBudget *dualcredit.Budget
+	pairMu           sync.Mutex
+	pairs            map[string]*pendingPair
 	// BackendManagers contains a list of BackendManagers
 	BackendManagers []BackendManager
 
@@ -907,6 +911,13 @@ func (s *ProxyServer) serveRecvFrontend(frontend *Frontend, recvCh <-chan *clien
 				s.sendFrontendClose(frontend, connID, "backend uninitialized")
 				continue
 			}
+			if backend.flow != nil {
+				backend.finishUpload(connID)
+				return
+			}
+			if pkt.GetCloseRequest().Abort || pkt.GetCloseRequest().FinalOffset != nil {
+				pkt = newCloseRequestPacket(connID)
+			}
 			if err := backend.Send(pkt); err != nil {
 				// TODO: retry with other backends connecting to this agent.
 				klog.ErrorS(err, "CLOSE_REQ to Backend failed", "connectionID", connID)
@@ -959,7 +970,13 @@ func (s *ProxyServer) serveRecvFrontend(frontend *Frontend, recvCh <-chan *clien
 				s.sendFrontendClose(frontend, firstConnID, "mismatched connection IDs")
 				return
 			}
-			if err := backend.Send(pkt); err != nil {
+			ctx := backend.Context()
+			if backend.flow != nil {
+				ctx = frontend.stream.Context()
+			} else if d := pkt.GetData(); d.Sequence != 0 || d.Offset != 0 || d.SharedSlots != 0 {
+				pkt = &client.Packet{Type: client.PacketType_DATA, Payload: &client.Packet_Data{Data: &client.Data{ConnectID: connID, Data: data, Error: pkt.GetData().Error}}}
+			}
+			if err := backend.SendContext(ctx, pkt); err != nil {
 				// TODO: retry with other backends connecting to this agent.
 				klog.ErrorS(err, "DATA to Backend failed", "connectionID", connID)
 				continue
@@ -1078,7 +1095,7 @@ func (s *ProxyServer) connect(stream AgentStream) error {
 	}
 
 	h := metadata.Pairs(header.ServerID, s.serverID, header.ServerCount, strconv.Itoa(s.serverCount))
-	if err := stream.SendHeader(h); err != nil {
+	if err := s.negotiate(backend, h); err != nil {
 		klog.ErrorS(err, "Failed to send server count back to agent", "agentID", agentID)
 		return err
 	}
@@ -1087,6 +1104,10 @@ func (s *ProxyServer) connect(stream AgentStream) error {
 	recvCh := make(chan *client.Packet, s.xfrChannelSize)
 	backend.recvCh = recvCh
 
+	if backend.flow != nil {
+		defer backend.flow.Close()
+		go backend.flow.Run()
+	}
 	s.addBackend(backend)
 	defer s.removeBackend(backend)
 	connectedAt := time.Now()
@@ -1145,6 +1166,10 @@ func (s *ProxyServer) readBackendToChannel(backend *Backend, recvCh chan *client
 
 // route the packet back to the correct client
 func (s *ProxyServer) serveRecvBackend(backend *Backend, agentID string, recvCh <-chan *client.Packet) {
+	connectionKey := agentID
+	if backend.flow != nil {
+		connectionKey = backend.connectionKey()
+	}
 	defer func() {
 		// Drain recvCh to ensure that readBackendToChannel is not blocked on a channel write.
 		// This should never happen, as termination of this function should only be initiated by closing recvCh.
@@ -1182,7 +1207,7 @@ func (s *ProxyServer) serveRecvBackend(backend *Backend, agentID string, recvCh 
 		}
 
 		// Close all established connections when the agent connection is closed
-		established, err := s.removeEstablishedForBackendConn(agentID, backend)
+		established, err := s.removeEstablishedForBackendConn(connectionKey, backend)
 		if err != nil {
 			return
 		}
@@ -1200,6 +1225,9 @@ func (s *ProxyServer) serveRecvBackend(backend *Backend, agentID string, recvCh 
 				},
 			}
 			pkt.GetCloseResponse().ConnectID = frontend.connectID
+			if backend.flow != nil {
+				pkt.GetCloseResponse().Error = io.ErrUnexpectedEOF.Error()
+			}
 			if err := frontend.send(pkt); err != nil {
 				klog.ErrorS(err, "CLOSE_RSP to frontend failed", "agentID", agentID)
 			}
@@ -1207,6 +1235,27 @@ func (s *ProxyServer) serveRecvBackend(backend *Backend, agentID string, recvCh 
 	}()
 
 	for pkt := range recvCh {
+		if backend.flow != nil {
+			switch pkt.Type {
+			case client.PacketType_FLOW_CONTROL:
+				if !backend.flow.Handle(pkt.GetFlowControl()) {
+					backend.Retire()
+					return
+				}
+				continue
+			case client.PacketType_DATA:
+				backend.Retire()
+				return
+			case client.PacketType_CLOSE_RSP:
+				c := pkt.GetCloseResponse()
+				if c == nil {
+					backend.Retire()
+					return
+				}
+				backend.flow.RemoteClose(c.ConnectID, c.FinalOffset, c.Abort || c.Error != "")
+				continue
+			}
+		}
 		switch pkt.Type {
 		case client.PacketType_DIAL_RSP:
 			resp := pkt.GetDialResponse()
@@ -1244,8 +1293,12 @@ func (s *ProxyServer) serveRecvBackend(backend *Backend, agentID string, recvCh 
 				// and leak the backend connection. A frontend can also start
 				// sending as soon as it learns the connection ID.
 				// TODO: this connection may be cleaned on serveRecvFrontend exit, make it independent.
-				s.addEstablished(agentID, resp.ConnectID, frontend)
+				s.addEstablished(connectionKey, resp.ConnectID, frontend)
 				frontend.frontend.closeWithBackend(backend)
+				if backend.flow != nil {
+					s.openDualCredit(backend, frontend, pkt)
+					continue
+				}
 				if err := frontend.send(pkt); err != nil {
 					klog.ErrorS(err, "DIAL_RSP send to frontend stream failure",
 						"dialID", resp.Random, "agentID", agentID, "connectionID", resp.ConnectID)

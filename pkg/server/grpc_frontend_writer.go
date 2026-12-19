@@ -40,6 +40,7 @@ type grpcFrontendStream struct {
 	writeCh      chan *client.Packet
 	closed       chan struct{}
 	stopOnce     sync.Once
+	completed    sync.Map
 	writerDone   chan struct{}
 	writeMetrics frontendWriteQueueMetrics
 }
@@ -90,6 +91,9 @@ func (g *grpcFrontendStream) serveFrontendWrites() {
 					klog.ErrorS(err, "Queued send to gRPC frontend failed", "packetType", pkt.Type)
 				}
 				return
+			}
+			if done, ok := g.completed.Load(pkt); ok {
+				close(done.(chan struct{}))
 			}
 		case <-g.closed:
 			return

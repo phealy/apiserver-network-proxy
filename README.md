@@ -102,6 +102,81 @@ On Linux they watch the files and a Secret volume's `..data` symlink. On other p
 other file layouts they rely on a poll. If a reload fails, the last valid files stay in use and
 `tls_certificate_reload_failure_total` counts the failure.
 
+## Adaptive dual credits
+
+The server and agent negotiate adaptive dual credits by default. If either
+peer is older or starts with `--credit-based-transport=false`, the pair
+uses the legacy tunnel. The setting takes effect on new tunnels.
+
+Each process reads the smallest finite `memory.max` in its visible Linux
+cgroup v2 hierarchy at startup. No Kubernetes Downward API configuration
+is required. Restart the process after resizing its container.
+
+If no finite limit is readable (for example, on cgroup v1), optionally set
+`KONNECTIVITY_MEMORY_LIMIT_BYTES` to the container limit in bytes, such as
+`2147483648` for 2 GiB. This fallback never overrides a detected limit.
+
+`--flow-stall-timeout` defaults to 60 seconds on both peers. A connection
+with pending work and no progress for that interval is closed, releasing
+its credits. Idle connections are unaffected. Set `--flow-stall-timeout=0`
+on both peers to disable the timeout.
+
+These limits cover DATA buffers, not total process memory.
+Allow headroom for frontend queues, gRPC, TLS, sockets and Go runtime
+overhead. `GOMEMLIMIT` is a separate soft runtime target.
+
+### Connection admission and flow control
+
+There is no fixed connection count. Each peer reserves two 4 KiB slots
+per admitted connection: one for incoming DATA and one for a staged read.
+HTTP CONNECT and agent socket reads start at 4 KiB and borrow buffers up
+to 32 KiB from the local pool during bursts.
+Each slot beyond the private window requires shared credit. The sender charges
+DATA before sending and keeps no replay copy. Delivery updates for up to 128
+connections share one control packet.
+
+Each direction starts with a 4 MiB limit on outstanding DATA, not a 4 MiB
+reservation. The receiver samples completed writes every 125 ms. After two
+consecutive fast samples, it doubles the limit to 8 or 16 MiB if the latest
+sample delivered at least half the current window. It halves the limit down
+to 4 MiB when delivery falls below one eighth of the window. Shrinking the
+window pauses new sends until outstanding DATA fits again.
+
+On incoming DATA, the tunnel requests a refill from the process pool when
+at most seven eighths of the sending connection's window remains available.
+All connections on that tunnel share these grants. Unspent grants return
+after 250 ms without borrowing.
+
+With a container limit, one quarter funds dual-credit buffers. A quarter of
+that budget is reserved for private windows and staged reads. For example,
+a 1 GiB limit protects 64 MiB for 8,192 connections. New connections can
+also use ungranted shared capacity.
+Outstanding grants, including unused credits at a peer, remain charged until
+returned or released. Closing a connection frees its window for reuse by
+other connections or shared grants. If no limit is supplied, the shared pool
+defaults to 64 MiB and there is no aggregate private-window cap. Exhausting
+the shared pool leaves private windows usable. Exhausting the private budget
+and all ungranted shared space rejects new dials without closing existing
+connections.
+
+Each receiver samples individual downstream writes, not the user's aggregate
+bandwidth. A backlogged connection delivering less than 64 KiB in a 125 ms
+sample stops borrowing. Its queued and in-flight DATA remains charged until
+delivered or discarded on close. Writes repay borrowed slots first. Four
+consecutive samples with fast writes or positive progress and an empty
+backlog restore borrowing, even when RTT limits the private window.
+Eligible senders compete for available credits one frame at a time.
+This isolates stalls; it does not
+enforce a rate limit or guarantee a fair split between streams.
+
+On Linux, when a write to a dedicated socket stalls, the receiver samples
+the socket's send queue (`TIOCOUTQ`). A decrease extends the stall deadline
+on both peers without returning credits or promoting the connection. Credits
+return when a write completes, so a slow reader can repay them in batches.
+Both peers must support this feedback. Queue changes can be coarse, and TCP
+acknowledgments need not mean an application read the data. Other platforms
+and multiplexed gRPC frontends rely on completed writes and delivery feedback.
+
 ## Examples
 
 The current examples run two actual services as well as a sample client on one end and a sample destination for

@@ -39,18 +39,22 @@ var File_proto_agent_agent_proto protoreflect.FileDescriptor
 
 const file_proto_agent_agent_proto_rawDesc = "" +
 	"\n" +
-	"\x17proto/agent/agent.proto\x1a-konnectivity-client/proto/client/client.proto21\n" +
+	"\x17proto/agent/agent.proto\x1a-konnectivity-client/proto/client/client.proto2T\n" +
 	"\fAgentService\x12!\n" +
-	"\aConnect\x12\a.Packet\x1a\a.Packet\"\x00(\x010\x01B1Z/sigs.k8s.io/apiserver-network-proxy/proto/agentb\x06proto3"
+	"\aConnect\x12\a.Packet\x1a\a.Packet\"\x00(\x010\x01\x12!\n" +
+	"\vConnectData\x12\x05.Data\x1a\x05.Data\"\x00(\x010\x01B1Z/sigs.k8s.io/apiserver-network-proxy/proto/agentb\x06proto3"
 
 var file_proto_agent_agent_proto_goTypes = []any{
 	(*client.Packet)(nil), // 0: Packet
+	(*client.Data)(nil),   // 1: Data
 }
 var file_proto_agent_agent_proto_depIdxs = []int32{
 	0, // 0: AgentService.Connect:input_type -> Packet
-	0, // 1: AgentService.Connect:output_type -> Packet
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
+	1, // 1: AgentService.ConnectData:input_type -> Data
+	0, // 2: AgentService.Connect:output_type -> Packet
+	1, // 3: AgentService.ConnectData:output_type -> Data
+	2, // [2:4] is the sub-list for method output_type
+	0, // [0:2] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name

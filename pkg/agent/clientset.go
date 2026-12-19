@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/agent/metrics"
+	"sigs.k8s.io/apiserver-network-proxy/pkg/dualcredit"
 )
 
 const (
@@ -38,6 +39,7 @@ const (
 
 // ClientSet consists of clients connected to each instance of an HA proxy server.
 type ClientSet struct {
+	dualCreditBudget *dualcredit.Budget
 	// mu guards access to the clients map
 	mu sync.Mutex
 
@@ -190,6 +192,7 @@ func (cs *ClientSet) removeClient(c *Client) bool {
 }
 
 type ClientSetConfig struct {
+	DualCreditBudget        *dualcredit.Budget
 	Address                 string
 	AgentID                 string
 	AgentIdentifiers        string
@@ -208,6 +211,7 @@ type ClientSetConfig struct {
 
 func (cc *ClientSetConfig) NewAgentClientSet(drainCh, stopCh <-chan struct{}) *ClientSet {
 	return &ClientSet{
+		dualCreditBudget:        cc.DualCreditBudget,
 		clients:                 make(map[string]*Client),
 		agentID:                 cc.AgentID,
 		agentIdentifiers:        cc.AgentIdentifiers,

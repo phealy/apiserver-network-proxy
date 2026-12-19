@@ -18,13 +18,12 @@ package dualcredit
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/stretchr/testify/require"
 )
 
 type blockedSocket struct {
@@ -39,16 +38,16 @@ func (s *blockedSocket) Write(p []byte) (int, error) {
 
 func TestDualSocketDrainExtendsBothDeadlinesWithoutReturningCredits(t *testing.T) {
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix"})
-	require.NoError(t, err)
+	checkErr(t, err)
 	defer listener.Close()
 	reader, err := net.DialUnix("unix", nil, listener.Addr().(*net.UnixAddr))
-	require.NoError(t, err)
+	checkErr(t, err)
 	defer reader.Close()
 	writer, err := listener.AcceptUnix()
-	require.NoError(t, err)
+	checkErr(t, err)
 	defer writer.Close()
 	_, err = writer.Write([]byte("queued"))
-	require.NoError(t, err)
+	checkErr(t, err)
 
 	synctest.Test(t, func(t *testing.T) {
 		opts := Options{Enabled: true, StallTimeout: time.Minute}
@@ -61,38 +60,50 @@ func TestDualSocketDrainExtendsBothDeadlinesWithoutReturningCredits(t *testing.T
 		defer close(socket.unblock)
 		ended := make(chan error, 2)
 		end := func(err error, _ uint64) { ended <- err }
-		require.NoError(t, tx.Open(1, true, nil, end))
-		require.NoError(t, rx.OpenEndpoint(1, true, socket, end))
+		checkErr(t, tx.Open(1, true, nil, end))
+		checkErr(t, rx.OpenEndpoint(1, true, socket, end))
 		for range 2 {
-			require.NoError(t, tx.Write(t.Context(), 1, []byte("pending")))
-			require.True(t, rx.receive(<-wire))
-			require.True(t, tx.Handle(dualFeedback(rx)))
+			checkErr(t, tx.Write(t.Context(), 1, []byte("pending")))
+			if !rx.receive(<-wire) {
+				t.Fatal("rejected valid DATA")
+			}
+			if !tx.Handle(dualFeedback(rx)) {
+				t.Fatal("rejected valid flow control")
+			}
 		}
 
 		time.Sleep(30 * time.Second)
 		synctest.Wait()
 		_, err := io.ReadFull(reader, make([]byte, len("queued")))
-		require.NoError(t, err)
+		checkErr(t, err)
 		time.Sleep(6 * time.Second)
 		synctest.Wait()
 		update := dualFeedback(rx)
-		require.Len(t, update.Deliveries, 1)
-		require.NotZero(t, update.Deliveries[0].DrainSequence)
-		require.Zero(t, update.Deliveries[0].DeliveredSlots)
-		require.True(t, tx.Handle(update))
+		checkValue(t, len(update.Deliveries), 1)
+		if update.Deliveries[0].DrainSequence == 0 {
+			t.Fatal("expected a nonzero drain sequence")
+		}
+		checkValue(t, update.Deliveries[0].DeliveredSlots, 0)
+		if !tx.Handle(update) {
+			t.Fatal("rejected valid flow control")
+		}
 		time.Sleep(30 * time.Second)
 		synctest.Wait()
-		require.Empty(t, ended)
+		checkValue(t, len(ended), 0)
 		rx.mu.Lock()
 		debt := rx.flows[1].rx.debt
 		rx.mu.Unlock()
-		require.EqualValues(t, 1, debt)
-		require.True(t, tx.Handle(update), "duplicate feedback must not extend the deadline")
+		checkValue(t, debt, 1)
+		if !tx.Handle(update) {
+			t.Fatal("duplicate feedback must not extend the deadline")
+		}
 		time.Sleep(31 * time.Second)
 		synctest.Wait()
-		require.Len(t, ended, 2)
+		checkValue(t, len(ended), 2)
 		for range 2 {
-			require.ErrorIs(t, <-ended, context.DeadlineExceeded)
+			if err := <-ended; !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+			}
 		}
 	})
 }

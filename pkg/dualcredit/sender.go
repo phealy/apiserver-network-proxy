@@ -50,15 +50,29 @@ func (t *Tunnel) Handle(c *pb.FlowControl) bool {
 	return true
 }
 
-func (t *Tunnel) sendSpace(f *flow) (int, <-chan struct{}) {
+func (t *Tunnel) sendSpace(ctx context.Context, f *flow) (int, <-chan struct{}, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	if f == nil {
+		return 0, nil, net.ErrClosed
+	}
+	if f.tx.finishing {
+		// A peer CLOSE can overtake delivery feedback. Don't let the
+		// endpoint copy loop abort the flow while the last ACK is pending.
+		if f.rx.closing {
+			return 0, f.done, nil
+		}
+		return 0, nil, net.ErrClosed
+	}
 	if !f.tx.ready {
-		return 0, f.wait()
+		return 0, f.wait(), nil
 	}
 	_, space := t.dualSpace(&f.tx)
 	if space == 0 {
-		return 0, t.dualWait(f)
+		return 0, t.dualWait(f), nil
 	}
-	return int(min(frameLimit, space*Chunk)), nil
+	return int(min(frameLimit, space*Chunk)), nil, nil
 }
 
 // WaitRead gates the next endpoint read without reserving memory for an idle socket.
@@ -66,14 +80,10 @@ func (t *Tunnel) WaitRead(ctx context.Context, id int64) error {
 	for {
 		t.mu.Lock()
 		f := t.flows[id]
-		if f == nil || f.tx.finishing {
-			t.mu.Unlock()
-			return net.ErrClosed
-		}
-		_, wake := t.sendSpace(f)
+		_, wake, err := t.sendSpace(ctx, f)
 		t.mu.Unlock()
 		if wake == nil {
-			return nil
+			return err
 		}
 		select {
 		case <-ctx.Done():
@@ -167,16 +177,13 @@ func (t *Tunnel) send(ctx context.Context, id int64, data []byte, committed *int
 		}
 		t.mu.Lock()
 		f := t.flows[id]
-		if f == nil || f.tx.finishing || ctx.Err() != nil {
+		limit, wake, err := t.sendSpace(ctx, f)
+		if err != nil || wake != nil {
 			t.mu.Unlock()
 			<-t.writer
-			return net.ErrClosed
-		}
-		s := &f.tx
-		limit, wake := t.sendSpace(f)
-		if wake != nil {
-			t.mu.Unlock()
-			<-t.writer
+			if err != nil {
+				return err
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -186,6 +193,7 @@ func (t *Tunnel) send(ctx context.Context, id int64, data []byte, committed *int
 			}
 			continue
 		}
+		s := &f.tx
 		t.seq++
 		n := min(len(data), limit)
 		d := &pb.Data{ConnectID: id, Sequence: t.seq, Offset: s.offset, Data: bytes.Clone(data[:n])}
@@ -196,7 +204,7 @@ func (t *Tunnel) send(ctx context.Context, id int64, data []byte, committed *int
 			t.watch(f)
 		}
 		t.mu.Unlock()
-		err := t.stream.Send(d)
+		err = t.stream.Send(d)
 		<-t.writer
 		if err != nil {
 			t.Close()

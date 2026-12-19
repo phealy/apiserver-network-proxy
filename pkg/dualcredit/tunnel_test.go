@@ -19,16 +19,31 @@ package dualcredit
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/spf13/pflag"
-	"github.com/stretchr/testify/require"
 	pb "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client"
 )
+
+func checkErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkValue[T comparable](t *testing.T, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
 
 type capture chan *pb.Data
 
@@ -39,7 +54,7 @@ func testTunnel(t *testing.T, b *Budget, wire capture) *Tunnel {
 	t.Helper()
 	tun := New(b, false, wire, nil, func() {})
 	t.Cleanup(tun.Close)
-	require.NoError(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {}))
+	checkErr(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {}))
 	return tun
 }
 
@@ -48,15 +63,17 @@ func TestFlowStallTimeoutDisabled(t *testing.T) {
 		opts := newOptions(nil)
 		flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 		opts.AddFlags(flags)
-		require.NoError(t, flags.Parse([]string{"--flow-stall-timeout=0"}))
-		require.NoError(t, opts.Validate())
+		checkErr(t, flags.Parse([]string{"--flow-stall-timeout=0"}))
+		checkErr(t, opts.Validate())
 		tun := testTunnel(t, opts.Budget(), make(capture, 1))
-		require.NoError(t, tun.Write(t.Context(), 1, []byte("pending")))
+		checkErr(t, tun.Write(t.Context(), 1, []byte("pending")))
 		time.Sleep(time.Hour)
-		require.True(t, tun.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, Deliveries: []*pb.Delivery{{ConnectID: 1, DeliveredSlots: 1, WindowSlots: initialDualSlots}}}))
+		if !tun.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, Deliveries: []*pb.Delivery{{ConnectID: 1, DeliveredSlots: 1, WindowSlots: initialDualSlots}}}) {
+			t.Fatal("rejected valid flow control")
+		}
 		n, err := tun.Finish(1)
-		require.NoError(t, err)
-		require.EqualValues(t, len("pending"), n)
+		checkErr(t, err)
+		checkValue(t, n, uint64(len("pending")))
 	})
 }
 
@@ -65,37 +82,49 @@ func TestDefaultStallTimeoutReclaimsBorrowedCredits(t *testing.T) {
 		opts := newOptions(nil)
 		flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 		opts.AddFlags(flags)
-		require.NoError(t, flags.Parse(nil))
-		require.NoError(t, opts.Validate())
+		checkErr(t, flags.Parse(nil))
+		checkErr(t, opts.Validate())
 		b := opts.Budget()
 		tun := New(b, false, nil, nil, func() {})
 		defer tun.Close()
 		block := make(chan struct{})
 		defer close(block)
 		ended := make(chan error, 1)
-		require.NoError(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { <-block; return nil }, func(err error, _ uint64) { ended <- err }))
+		checkErr(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { <-block; return nil }, func(err error, _ uint64) { ended <- err }))
 		f := tun.flows[1]
-		require.True(t, tun.receive(&pb.Data{ConnectID: 1, Sequence: 1, Data: []byte{1}}))
+		if !tun.receive(&pb.Data{ConnectID: 1, Sequence: 1, Data: []byte{1}}) {
+			t.Fatal("rejected valid DATA")
+		}
 		synctest.Wait()
-		require.True(t, tun.receive(&pb.Data{ConnectID: 1, Sequence: 2, Offset: 1, SharedSlots: 1, Data: []byte{2}}))
-		require.True(t, tun.receive(&pb.Data{ConnectID: 1, Sequence: 3, Offset: 2, SharedSlots: 1, Data: []byte{3}}))
-		require.Len(t, f.rx.queue, 1)
-		require.Len(t, f.rx.burst, 1)
-		require.True(t, tun.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: tun.dual.available}))
+		if !tun.receive(&pb.Data{ConnectID: 1, Sequence: 2, Offset: 1, SharedSlots: 1, Data: []byte{2}}) {
+			t.Fatal("rejected valid DATA")
+		}
+		if !tun.receive(&pb.Data{ConnectID: 1, Sequence: 3, Offset: 2, SharedSlots: 1, Data: []byte{3}}) {
+			t.Fatal("rejected valid DATA")
+		}
+		checkValue(t, len(f.rx.queue), 1)
+		checkValue(t, len(f.rx.burst), 1)
+		if !tun.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: tun.dual.available}) {
+			t.Fatal("rejected valid flow control")
+		}
 		time.Sleep(59 * time.Second)
 		synctest.Wait()
-		require.Empty(t, ended)
+		checkValue(t, len(ended), 0)
 		b.mu.Lock()
 		held := b.sharedUsed
 		b.mu.Unlock()
-		require.EqualValues(t, 2, held)
+		checkValue(t, held, 2)
 		time.Sleep(time.Second)
 		synctest.Wait()
-		require.Len(t, ended, 1)
-		require.ErrorIs(t, <-ended, context.DeadlineExceeded)
-		require.Empty(t, f.rx.queue)
-		require.Nil(t, f.rx.burst)
-		require.Zero(t, b.sharedUsed)
+		checkValue(t, len(ended), 1)
+		if err := <-ended; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+		}
+		checkValue(t, len(f.rx.queue), 0)
+		if f.rx.burst != nil {
+			t.Fatal("expected f.rx.burst to be nil")
+		}
+		checkValue(t, b.sharedUsed, 0)
 	})
 }
 
@@ -104,33 +133,43 @@ func TestFlowStallTimeout(t *testing.T) {
 		opts := newOptions(nil)
 		flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 		opts.AddFlags(flags)
-		require.NoError(t, flags.Parse([]string{"--flow-stall-timeout=5s"}))
-		require.NoError(t, opts.Validate())
+		checkErr(t, flags.Parse([]string{"--flow-stall-timeout=5s"}))
+		checkErr(t, opts.Validate())
 		tun := New(opts.Budget(), false, nil, nil, func() {})
 		defer tun.Close()
 		deliver := make(chan struct{})
 		defer close(deliver)
 		ended := make(chan error, 1)
-		require.NoError(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { <-deliver; return nil }, func(err error, _ uint64) { ended <- err }))
+		checkErr(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { <-deliver; return nil }, func(err error, _ uint64) { ended <- err }))
 		time.Sleep(time.Minute)
-		require.Empty(t, ended, "idle connections should not expire")
+		if len(ended) != 0 {
+			t.Fatal("idle connections should not expire")
+		}
 		for i := range uint64(2) {
-			require.True(t, tun.receive(&pb.Data{ConnectID: 1, Sequence: i + 1, Offset: i, SharedSlots: uint32(i), Data: []byte{1}}))
+			if !tun.receive(&pb.Data{ConnectID: 1, Sequence: i + 1, Offset: i, SharedSlots: uint32(i), Data: []byte{1}}) {
+				t.Fatal("rejected valid DATA")
+			}
 		}
 		time.Sleep(4 * time.Second)
 		deliver <- struct{}{}
 		synctest.Wait()
 		time.Sleep(4 * time.Second)
-		require.Empty(t, ended, "delivery should extend the deadline")
+		if len(ended) != 0 {
+			t.Fatal("delivery should extend the deadline")
+		}
 		time.Sleep(time.Second)
 		synctest.Wait()
-		require.Len(t, ended, 1)
-		require.ErrorIs(t, <-ended, context.DeadlineExceeded)
+		checkValue(t, len(ended), 1)
+		if err := <-ended; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+		}
 	})
 }
 
 func TestFlowStallTimeoutValidation(t *testing.T) {
-	require.ErrorContains(t, (Options{Enabled: true, StallTimeout: -time.Second}).Validate(), "flow-stall-timeout")
+	if err := (Options{Enabled: true, StallTimeout: -time.Second}).Validate(); err == nil || !strings.Contains(err.Error(), "flow-stall-timeout") {
+		t.Fatalf("got %v, want error containing %q", err, "flow-stall-timeout")
+	}
 }
 
 func TestDualCreditOptions(t *testing.T) {
@@ -138,14 +177,18 @@ func TestDualCreditOptions(t *testing.T) {
 	o := newOptions(nil)
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	o.AddFlags(flags)
-	require.NoError(t, flags.Parse(nil))
-	require.NoError(t, o.Validate())
+	checkErr(t, flags.Parse(nil))
+	checkErr(t, o.Validate())
 	b := o.Budget()
-	require.NotNil(t, b)
-	require.EqualValues(t, 48<<20, b.sharedLimit*Chunk)
-	require.EqualValues(t, 16<<20, b.windowLimit*Chunk)
-	require.NoError(t, flags.Parse([]string{"--credit-based-transport=false"}))
-	require.Nil(t, o.Budget())
+	if b == nil {
+		t.Fatal("expected b to be non-nil")
+	}
+	checkValue(t, b.sharedLimit*Chunk, 48<<20)
+	checkValue(t, b.windowLimit*Chunk, 16<<20)
+	checkErr(t, flags.Parse([]string{"--credit-based-transport=false"}))
+	if o.Budget() != nil {
+		t.Fatal("expected o.Budget() to be nil")
+	}
 }
 
 func dualFeedback(tun *Tunnel) *pb.FlowControl {
@@ -160,13 +203,76 @@ func TestDualCloseBeforeFinalDeliveryBatch(t *testing.T) {
 		wire := make(capture, 1)
 		tx := testTunnel(t, opts.Budget(), wire)
 		rx := testTunnel(t, opts.Budget(), nil)
-		require.NoError(t, tx.Write(t.Context(), 1, []byte("request")))
-		require.True(t, rx.receive(<-wire))
+		checkErr(t, tx.Write(t.Context(), 1, []byte("request")))
+		if !rx.receive(<-wire) {
+			t.Fatal("rejected valid DATA")
+		}
 		synctest.Wait()
-		require.True(t, rx.Abort(1, nil))
+		if !rx.Abort(1, nil) {
+			t.Fatal("rejected valid flow abort")
+		}
 		tx.RemoteClose(1, new(uint64(0)), false)
-		require.True(t, tx.Handle(dualFeedback(rx)))
-		require.Empty(t, tx.flows)
+		if !tx.Handle(dualFeedback(rx)) {
+			t.Fatal("rejected valid flow control")
+		}
+		checkValue(t, len(tx.flows), 0)
+	})
+}
+
+func TestRemoteCloseWhileAwaitingDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := Options{Enabled: true}.Budget()
+		wire := make(capture, 1)
+		tx := New(b, true, wire, nil, func() {})
+		defer tx.Close()
+		ended := make(chan error, 1)
+		if err := tx.Open(1, true, nil, func(err error, _ uint64) { ended <- err }); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Write(t.Context(), 1, []byte("response")); err != nil {
+			t.Fatal(err)
+		}
+		rx := testTunnel(t, b, nil)
+		if !rx.receive(<-wire) {
+			t.Fatal("peer rejected response")
+		}
+		synctest.Wait()
+
+		// The peer's CLOSE overtakes its batched delivery update.
+		tx.RemoteClose(1, new(uint64), false)
+		copied := make(chan error, 1)
+		go func() {
+			err := tx.CopyFrom(t.Context(), 1, nil, bytes.NewReader(nil).Read)
+			tx.Abort(1, err)
+			copied <- err
+		}()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		written := make(chan error, 1)
+		go func() { written <- tx.Write(ctx, 1, []byte("late")) }()
+		synctest.Wait()
+		if len(copied) != 0 || len(ended) != 0 || len(tx.feedback) != 0 {
+			t.Fatal("sender aborted before the final delivery update")
+		}
+		cancel()
+		if err := <-written; !errors.Is(err, context.Canceled) {
+			t.Fatalf("late write returned %v, want context.Canceled", err)
+		}
+		if !tx.Handle(dualFeedback(rx)) {
+			t.Fatal("sender rejected final delivery")
+		}
+		synctest.Wait()
+		if err := <-copied; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("CopyFrom returned %v, want net.ErrClosed", err)
+		}
+		select {
+		case err := <-ended:
+			if err != nil {
+				t.Fatalf("graceful close: %v", err)
+			}
+		default:
+			t.Fatal("sender still open after final delivery")
+		}
 	})
 }
 
@@ -179,27 +285,35 @@ func TestDualEndpointEOFWhileWriteCompletes(t *testing.T) {
 		defer rx.Close()
 		written := make(chan struct{})
 		ended := make(chan error, 1)
-		require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error {
+		checkErr(t, rx.Open(1, true, func([]byte, <-chan struct{}) error {
 			<-written
 			return nil
 		}, func(err error, _ uint64) { ended <- err }))
-		require.NoError(t, tx.Write(t.Context(), 1, []byte("request")))
-		require.True(t, rx.receive(<-wire))
+		checkErr(t, tx.Write(t.Context(), 1, []byte("request")))
+		if !rx.receive(<-wire) {
+			t.Fatal("rejected valid DATA")
+		}
 		synctest.Wait()
 
 		offset, err := rx.Finish(1)
-		require.NoError(t, err)
-		require.True(t, rx.Abort(1, nil))
+		checkErr(t, err)
+		if !rx.Abort(1, nil) {
+			t.Fatal("rejected valid flow abort")
+		}
 		synctest.Wait()
 		closedEarly := len(ended) != 0
 		close(written)
 		synctest.Wait()
-		require.False(t, closedEarly, "EOF overtook the pending write")
-		require.Len(t, ended, 1)
-		require.NoError(t, <-ended)
+		if closedEarly {
+			t.Fatal("EOF overtook the pending write")
+		}
+		checkValue(t, len(ended), 1)
+		checkErr(t, <-ended)
 		tx.RemoteClose(1, &offset, false)
-		require.True(t, tx.Handle(dualFeedback(rx)))
-		require.Empty(t, tx.flows)
+		if !tx.Handle(dualFeedback(rx)) {
+			t.Fatal("rejected valid flow control")
+		}
+		checkValue(t, len(tx.flows), 0)
 	})
 }
 
@@ -209,11 +323,13 @@ func TestDualSharedBudgetAndIdleReturn(t *testing.T) {
 		first := testTunnel(t, b, nil)
 		second := testTunnel(t, b, nil)
 		for _, tun := range []*Tunnel{first, second} {
-			require.True(t, tun.receive(&pb.Data{ConnectID: 1, Sequence: 1, Data: []byte("private")}))
+			if !tun.receive(&pb.Data{ConnectID: 1, Sequence: 1, Data: []byte("private")}) {
+				t.Fatal("rejected valid DATA")
+			}
 			synctest.Wait()
 		}
-		require.Equal(t, b.sharedLimit, b.sharedUsed)
-		require.Zero(t, second.dual.available)
+		checkValue(t, b.sharedUsed, b.sharedLimit)
+		checkValue(t, second.dual.available, 0)
 		tx := testTunnel(t, Options{Enabled: true}.Budget(), nil)
 		go func() {
 			tx.control = func(p *pb.Packet) error {
@@ -226,15 +342,19 @@ func TestDualSharedBudgetAndIdleReturn(t *testing.T) {
 		}()
 		firstGrant := dualFeedback(first)
 		firstGrant.Deliveries = nil
-		require.True(t, tx.Handle(firstGrant))
+		if !tx.Handle(firstGrant) {
+			t.Fatal("rejected valid flow control")
+		}
 		time.Sleep(idleLease + 2*time.Millisecond)
 		synctest.Wait()
-		require.Zero(t, b.sharedUsed)
-		require.True(t, second.receive(&pb.Data{ConnectID: 1, Sequence: 2, Offset: 7, Data: []byte("borrow")}))
+		checkValue(t, b.sharedUsed, 0)
+		if !second.receive(&pb.Data{ConnectID: 1, Sequence: 2, Offset: 7, Data: []byte("borrow")}) {
+			t.Fatal("rejected valid DATA")
+		}
 		synctest.Wait()
-		require.Equal(t, b.sharedLimit, second.dual.available)
+		checkValue(t, second.dual.available, b.sharedLimit)
 		second.Close()
-		require.Zero(t, b.sharedUsed)
+		checkValue(t, b.sharedUsed, 0)
 	})
 }
 
@@ -248,10 +368,12 @@ func TestDualEarlyRefillSharesProcessBudget(t *testing.T) {
 		send := func(data []byte, shared uint32) {
 			t.Helper()
 			seq++
-			require.True(t, rx.receive(&pb.Data{
+			if !rx.receive(&pb.Data{
 				ConnectID: 1, Sequence: seq, Offset: offset,
 				Data: data, SharedSlots: shared,
-			}))
+			}) {
+				t.Fatal("rejected valid DATA")
+			}
 			offset += uint64(len(data))
 			synctest.Wait()
 		}
@@ -260,12 +382,12 @@ func TestDualEarlyRefillSharesProcessBudget(t *testing.T) {
 		for range 15 {
 			send(frame, MaxFrame/Chunk)
 		}
-		require.Equal(t, initial, dualFeedback(rx).GrantTotal)
+		checkValue(t, dualFeedback(rx).GrantTotal, initial)
 		// The last frame reaches 512 KiB spent but still holds its slots
 		// when the receiver requests the refill.
 		send(frame, MaxFrame/Chunk)
-		require.Equal(t, initial+15*(MaxFrame/Chunk), dualFeedback(rx).GrantTotal)
-		require.Equal(t, b.sharedLimit-MaxFrame/Chunk, b.sharedUsed)
+		checkValue(t, dualFeedback(rx).GrantTotal, initial+15*(MaxFrame/Chunk))
+		checkValue(t, b.sharedUsed, b.sharedLimit-MaxFrame/Chunk)
 	})
 }
 
@@ -275,17 +397,21 @@ func TestDualWindowGrowthAndIdleDecay(t *testing.T) {
 		wire := make(capture, 1)
 		tx := testTunnel(t, opts.Budget(), wire)
 		rx := testTunnel(t, opts.Budget(), nil)
-		require.NoError(t, tx.Open(2, true, nil, func(error, uint64) {}))
+		checkErr(t, tx.Open(2, true, nil, func(error, uint64) {}))
 		frame := make([]byte, frameLimit)
 		send := func(data []byte) {
 			t.Helper()
-			require.NoError(t, tx.Write(t.Context(), 1, data))
-			require.True(t, rx.receive(<-wire))
+			checkErr(t, tx.Write(t.Context(), 1, data))
+			if !rx.receive(<-wire) {
+				t.Fatal("rejected valid DATA")
+			}
 		}
 		feedback := func() {
 			t.Helper()
 			synctest.Wait()
-			require.True(t, tx.Handle(dualFeedback(rx)))
+			if !tx.Handle(dualFeedback(rx)) {
+				t.Fatal("rejected valid flow control")
+			}
 		}
 		sample := func(mib, want int) {
 			t.Helper()
@@ -296,23 +422,29 @@ func TestDualWindowGrowthAndIdleDecay(t *testing.T) {
 			synctest.Wait()
 			time.Sleep(sampleInterval)
 			feedback()
-			require.EqualValues(t, want<<20, tx.flows[1].tx.windowSlots*Chunk)
-			require.EqualValues(t, 4<<20, tx.flows[2].tx.windowSlots*Chunk)
+			checkValue(t, tx.flows[1].tx.windowSlots*Chunk, uint64(want<<20))
+			checkValue(t, tx.flows[2].tx.windowSlots*Chunk, 4<<20)
 		}
 
 		send(frame[:Chunk])
 		feedback()
-		require.EqualValues(t, 4<<20, rx.budget.sharedUsed*Chunk)
+		checkValue(t, rx.budget.sharedUsed*Chunk, 4<<20)
 		sample(2, 4)
 		sample(2, 8)
 		sample(4, 16)
 		sample(8, 16)
-		require.LessOrEqual(t, rx.budget.sharedUsed, uint64(maxDualSlots))
-		require.Greater(t, rx.budget.sharedUsed, uint64(maxDualSlots/2))
+		if rx.budget.sharedUsed > uint64(maxDualSlots) {
+			t.Fatalf("rx.budget.sharedUsed = %v, want <= %v", rx.budget.sharedUsed, uint64(maxDualSlots))
+		}
+		if rx.budget.sharedUsed <= uint64(maxDualSlots/2) {
+			t.Fatalf("rx.budget.sharedUsed = %v, want > %v", rx.budget.sharedUsed, uint64(maxDualSlots/2))
+		}
 		sample(0, 8)
 		sample(0, 4)
-		require.True(t, rx.Handle(dualFeedback(tx)))
-		require.Zero(t, rx.budget.sharedUsed)
+		if !rx.Handle(dualFeedback(tx)) {
+			t.Fatal("rejected valid flow control")
+		}
+		checkValue(t, rx.budget.sharedUsed, 0)
 	})
 }
 
@@ -326,24 +458,36 @@ func TestDualWindowShrinkWhileFull(t *testing.T) {
 				Deliveries: []*pb.Delivery{{ConnectID: 1, WindowSlots: limit, DeliveredSlots: delivered}},
 			})
 		}
-		require.False(t, update(maxDualSlots+1, 0))
-		require.True(t, update(maxDualSlots, 0))
+		if update(maxDualSlots+1, 0) {
+			t.Fatal("accepted invalid window update")
+		}
+		if !update(maxDualSlots, 0) {
+			t.Fatal("rejected valid window update")
+		}
 		frame := make([]byte, frameLimit)
 		for range 2 * initialDualSlots / (MaxFrame / Chunk) {
-			require.NoError(t, tx.Write(t.Context(), 1, frame))
+			checkErr(t, tx.Write(t.Context(), 1, frame))
 			<-wire
 		}
-		require.True(t, update(initialDualSlots, 0))
+		if !update(initialDualSlots, 0) {
+			t.Fatal("rejected valid window update")
+		}
 		done := make(chan error, 1)
 		go func() { done <- tx.Write(t.Context(), 1, []byte("next")) }()
 		synctest.Wait()
-		require.Empty(t, wire)
-		require.True(t, update(initialDualSlots, initialDualSlots))
+		checkValue(t, len(wire), 0)
+		if !update(initialDualSlots, initialDualSlots) {
+			t.Fatal("rejected valid window update")
+		}
 		synctest.Wait()
-		require.Empty(t, wire)
-		require.True(t, update(initialDualSlots, initialDualSlots+1))
-		require.NoError(t, <-done)
-		require.Equal(t, []byte("next"), (<-wire).Data)
+		checkValue(t, len(wire), 0)
+		if !update(initialDualSlots, initialDualSlots+1) {
+			t.Fatal("rejected valid window update")
+		}
+		checkErr(t, <-done)
+		if !bytes.Equal((<-wire).Data, []byte("next")) {
+			t.Fatal("unexpected delivered bytes")
+		}
 	})
 }
 
@@ -370,25 +514,35 @@ func TestDualAdaptiveRead(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- tx.CopyFrom(t.Context(), 1, conn, src.Read) }()
 				synctest.Wait()
-				require.Len(t, wire, 1)
+				checkValue(t, len(wire), 1)
 				first := <-wire
-				require.Len(t, first.Data, Chunk)
-				require.Zero(t, first.SharedSlots)
-				require.True(t, rx.receive(first))
+				checkValue(t, len(first.Data), Chunk)
+				checkValue(t, first.SharedSlots, 0)
+				if !rx.receive(first) {
+					t.Fatal("rejected valid DATA")
+				}
 				synctest.Wait()
-				require.True(t, tx.Handle(dualFeedback(rx)))
+				if !tx.Handle(dualFeedback(rx)) {
+					t.Fatal("rejected valid flow control")
+				}
 				synctest.Wait()
-				require.Len(t, wire, 1)
+				checkValue(t, len(wire), 1)
 				next := <-wire
-				require.Len(t, next.Data, tc.frame)
-				require.EqualValues(t, slotsFor(next.Data)-1, next.SharedSlots)
-				require.True(t, rx.receive(next))
+				checkValue(t, len(next.Data), tc.frame)
+				checkValue(t, uint64(next.SharedSlots), slotsFor(next.Data)-1)
+				if !rx.receive(next) {
+					t.Fatal("rejected valid DATA")
+				}
 				synctest.Wait()
-				require.True(t, tx.Handle(dualFeedback(rx)))
+				if !tx.Handle(dualFeedback(rx)) {
+					t.Fatal("rejected valid flow control")
+				}
 				synctest.Wait()
-				require.ErrorIs(t, <-done, io.EOF)
-				require.Zero(t, tx.budget.sharedUsed)
-				require.EqualValues(t, Chunk+tc.frame, rx.flows[1].rx.offset)
+				if err := <-done; !errors.Is(err, io.EOF) {
+					t.Fatalf("got %v, want %v", err, io.EOF)
+				}
+				checkValue(t, tx.budget.sharedUsed, 0)
+				checkValue(t, rx.flows[1].rx.offset, uint64(Chunk+tc.frame))
 			})
 		})
 	}
@@ -398,12 +552,14 @@ func TestDualAdaptiveFrameRequiresSharedCredit(t *testing.T) {
 	b := Options{Enabled: true}.Budget()
 	rx := New(b, false, nil, nil, func() {})
 	defer rx.Close()
-	require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {}))
-	require.False(t, rx.receive(&pb.Data{
+	checkErr(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {}))
+	if rx.receive(&pb.Data{
 		ConnectID: 1, Sequence: 1,
 		Data: make([]byte, Chunk+1),
-	}))
-	require.Zero(t, b.sharedUsed)
+	}) {
+		t.Fatal("accepted invalid DATA")
+	}
+	checkValue(t, b.sharedUsed, 0)
 }
 
 func TestDualPrivateProgressWithSharedSlotsPinned(t *testing.T) {
@@ -417,32 +573,42 @@ func TestDualPrivateProgressWithSharedSlotsPinned(t *testing.T) {
 		gate := make(chan struct{})
 		defer close(gate)
 		end := func(error, uint64) {}
-		require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, end))
+		checkErr(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, end))
 		for range 2 {
-			require.NoError(t, tx.Write(t.Context(), 1, []byte("blocked")))
-			require.True(t, rx.receive(<-wire))
+			checkErr(t, tx.Write(t.Context(), 1, []byte("blocked")))
+			if !rx.receive(<-wire) {
+				t.Fatal("rejected valid DATA")
+			}
 			synctest.Wait()
-			require.True(t, tx.Handle(dualFeedback(rx)))
+			if !tx.Handle(dualFeedback(rx)) {
+				t.Fatal("rejected valid flow control")
+			}
 		}
-		require.EqualValues(t, 1, rx.flows[1].rx.debt)
-		require.NoError(t, tx.Open(2, true, nil, end))
+		checkValue(t, rx.flows[1].rx.debt, 1)
+		checkErr(t, tx.Open(2, true, nil, end))
 		var got bytes.Buffer
-		require.NoError(t, rx.Open(2, true, func(p []byte, _ <-chan struct{}) error { _, err := got.Write(p); return err }, end))
+		checkErr(t, rx.Open(2, true, func(p []byte, _ <-chan struct{}) error { _, err := got.Write(p); return err }, end))
 		want := bytes.Repeat([]byte("a"), 2*Chunk+1)
 		done := make(chan error, 1)
 		go func() { done <- tx.Write(t.Context(), 2, want) }()
 		for range 3 {
 			synctest.Wait()
-			require.Len(t, wire, 1)
+			checkValue(t, len(wire), 1)
 			frame := <-wire
-			require.Zero(t, frame.SharedSlots)
-			require.True(t, rx.receive(frame))
+			checkValue(t, frame.SharedSlots, 0)
+			if !rx.receive(frame) {
+				t.Fatal("rejected valid DATA")
+			}
 			synctest.Wait()
-			require.True(t, tx.Handle(dualFeedback(rx)))
+			if !tx.Handle(dualFeedback(rx)) {
+				t.Fatal("rejected valid flow control")
+			}
 		}
-		require.NoError(t, <-done)
-		require.Equal(t, want, got.Bytes())
-		require.EqualValues(t, 1, rx.flows[1].rx.debt)
+		checkErr(t, <-done)
+		if !bytes.Equal(got.Bytes(), want) {
+			t.Fatal("unexpected delivered bytes")
+		}
+		checkValue(t, rx.flows[1].rx.debt, 1)
 	})
 }
 
@@ -457,25 +623,35 @@ func TestDualWindowsBorrowAcrossTunnels(t *testing.T) {
 			return tun.Open(id, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {})
 		}
 		// Eight two-slot windows fit in the protected quarter of 64 slots.
-		require.NoError(t, open(first, 1))
+		checkErr(t, open(first, 1))
 		for id := int64(2); id <= 9; id++ {
-			require.NoError(t, open(second, id))
+			checkErr(t, open(second, id))
 		}
-		require.True(t, first.receive(&pb.Data{ConnectID: 1, Sequence: 1, Data: []byte("a")}))
+		if !first.receive(&pb.Data{ConnectID: 1, Sequence: 1, Data: []byte("a")}) {
+			t.Fatal("rejected valid DATA")
+		}
 		synctest.Wait()
-		require.EqualValues(t, 46, dualFeedback(first).GrantTotal)
-		require.ErrorIs(t, open(second, 10), ErrWindowLimit)
+		checkValue(t, dualFeedback(first).GrantTotal, 46)
+		if err := open(second, 10); !errors.Is(err, ErrWindowLimit) {
+			t.Fatalf("got %v, want %v", err, ErrWindowLimit)
+		}
 
-		require.True(t, first.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: 2}))
-		require.NoError(t, open(second, 10))
-		require.ErrorIs(t, open(second, 11), ErrWindowLimit)
+		if !first.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: 2}) {
+			t.Fatal("rejected valid flow control")
+		}
+		checkErr(t, open(second, 10))
+		if err := open(second, 11); !errors.Is(err, ErrWindowLimit) {
+			t.Fatalf("got %v, want %v", err, ErrWindowLimit)
+		}
 		second.Close()
-		require.True(t, first.receive(&pb.Data{ConnectID: 1, Sequence: 2, Offset: 1, Data: []byte("b")}))
+		if !first.receive(&pb.Data{ConnectID: 1, Sequence: 2, Offset: 1, Data: []byte("b")}) {
+			t.Fatal("rejected valid DATA")
+		}
 		synctest.Wait()
-		require.Equal(t, b.sharedLimit, first.dual.available)
+		checkValue(t, first.dual.available, b.sharedLimit)
 		first.Close()
-		require.Zero(t, b.sharedUsed)
-		require.Zero(t, b.windowSlots)
+		checkValue(t, b.sharedUsed, 0)
+		checkValue(t, b.windowSlots, 0)
 	})
 }
 
@@ -488,52 +664,74 @@ func TestDualDemotionKeepsInFlightData(t *testing.T) {
 		defer rx.Close()
 		read := make(chan struct{})
 		var delivered []byte
-		require.NoError(t, rx.Open(1, true, func(p []byte, _ <-chan struct{}) error {
+		checkErr(t, rx.Open(1, true, func(p []byte, _ <-chan struct{}) error {
 			<-read
 			delivered = append(delivered, p...)
 			return nil
 		}, func(error, uint64) {}))
-		require.NoError(t, tx.Write(t.Context(), 1, []byte{0}))
-		require.True(t, rx.receive(<-wire))
-		require.True(t, tx.Handle(dualFeedback(rx)))
+		checkErr(t, tx.Write(t.Context(), 1, []byte{0}))
+		if !rx.receive(<-wire) {
+			t.Fatal("rejected valid DATA")
+		}
+		if !tx.Handle(dualFeedback(rx)) {
+			t.Fatal("rejected valid flow control")
+		}
 		for i := range 3 {
-			require.NoError(t, tx.Write(t.Context(), 1, []byte{byte(1 + i)}))
+			checkErr(t, tx.Write(t.Context(), 1, []byte{byte(1 + i)}))
 		}
 		time.Sleep(sampleInterval)
 		synctest.Wait()
-		require.True(t, tx.Handle(dualFeedback(rx)))
-		require.True(t, tx.flows[1].tx.stopped)
+		if !tx.Handle(dualFeedback(rx)) {
+			t.Fatal("rejected valid flow control")
+		}
+		if !tx.flows[1].tx.stopped {
+			t.Fatal("expected tx.flows[1].tx.stopped to be true")
+		}
 		for range 3 {
 			d := <-wire
-			require.EqualValues(t, 1, d.SharedSlots)
-			require.True(t, rx.receive(d))
+			checkValue(t, d.SharedSlots, 1)
+			if !rx.receive(d) {
+				t.Fatal("rejected valid DATA")
+			}
 		}
 		wait := make(chan error, 1)
 		go func() { wait <- tx.Write(t.Context(), 1, []byte{4}) }()
 		synctest.Wait()
-		require.Empty(t, wait)
+		checkValue(t, len(wait), 0)
 		for range 3 {
 			read <- struct{}{}
 		}
 		synctest.Wait()
-		require.True(t, tx.Handle(dualFeedback(rx)))
+		if !tx.Handle(dualFeedback(rx)) {
+			t.Fatal("rejected valid flow control")
+		}
 		synctest.Wait()
-		require.Zero(t, rx.flows[1].rx.debt)
-		require.Empty(t, wait, "the private window is still full")
+		checkValue(t, rx.flows[1].rx.debt, 0)
+		if len(wait) != 0 {
+			t.Fatal("the private window is still full")
+		}
 		read <- struct{}{}
 		synctest.Wait()
-		require.True(t, tx.Handle(dualFeedback(rx)))
-		require.NoError(t, <-wait)
+		if !tx.Handle(dualFeedback(rx)) {
+			t.Fatal("rejected valid flow control")
+		}
+		checkErr(t, <-wait)
 		last := <-wire
-		require.Zero(t, last.SharedSlots)
-		require.True(t, rx.receive(last))
+		checkValue(t, last.SharedSlots, 0)
+		if !rx.receive(last) {
+			t.Fatal("rejected valid DATA")
+		}
 		close(read)
 		synctest.Wait()
-		require.Equal(t, []byte{0, 1, 2, 3, 4}, delivered)
-		require.True(t, tx.Handle(dualFeedback(rx)))
+		if !bytes.Equal(delivered, []byte{0, 1, 2, 3, 4}) {
+			t.Fatal("unexpected delivered bytes")
+		}
+		if !tx.Handle(dualFeedback(rx)) {
+			t.Fatal("rejected valid flow control")
+		}
 		n, err := tx.Finish(1)
-		require.NoError(t, err)
-		require.EqualValues(t, 5, n)
+		checkErr(t, err)
+		checkValue(t, n, 5)
 	})
 }
 
@@ -557,16 +755,18 @@ func TestDualUnfairAggregateLimit(t *testing.T) {
 		for i := range gates {
 			id := int64(i + 1)
 			gates[i] = make(chan struct{})
-			require.NoError(t, tx.Open(id, true, nil, end))
-			require.NoError(t, rx.Open(id, true, func(p []byte, _ <-chan struct{}) error {
+			checkErr(t, tx.Open(id, true, nil, end))
+			checkErr(t, rx.Open(id, true, func(p []byte, _ <-chan struct{}) error {
 				<-gates[i]
 				got[i] = append(got[i], p[0])
 				return nil
 			}, end))
 		}
 		send := func(id int64, value byte) {
-			require.NoError(t, tx.Write(t.Context(), id, bytes.Repeat([]byte{value}, Chunk)))
-			require.True(t, rx.receive(<-wire))
+			checkErr(t, tx.Write(t.Context(), id, bytes.Repeat([]byte{value}, Chunk)))
+			if !rx.receive(<-wire) {
+				t.Fatal("rejected valid DATA")
+			}
 		}
 		for i := range gates {
 			send(int64(i+1), 0)
@@ -594,34 +794,36 @@ func TestDualUnfairAggregateLimit(t *testing.T) {
 		}
 		synctest.Wait()
 		for i, frames := range []int{100, 20, 5, 0} {
-			require.Len(t, got[i], 1+frames)
+			checkValue(t, len(got[i]), 1+frames)
 			tx.mu.Lock()
 			demoted := tx.flows[int64(i+1)].tx.stopped
 			tx.mu.Unlock()
-			require.True(t, demoted)
+			if !demoted {
+				t.Fatal("expected demoted to be true")
+			}
 		}
 		// Return the idle lease. An unrelated connection still has
 		// a protected private window.
 		time.Sleep(idleLease + 2*time.Millisecond)
 		synctest.Wait()
-		require.Zero(t, tx.dual.unused)
-		require.NoError(t, tx.Open(5, true, nil, end))
+		checkValue(t, tx.dual.unused, 0)
+		checkErr(t, tx.Open(5, true, nil, end))
 		healthy := make(chan byte, 1)
-		require.NoError(t, rx.Open(5, true, func(p []byte, _ <-chan struct{}) error { healthy <- p[0]; return nil }, end))
+		checkErr(t, rx.Open(5, true, func(p []byte, _ <-chan struct{}) error { healthy <- p[0]; return nil }, end))
 		send(5, 42)
-		require.EqualValues(t, 42, <-healthy)
+		checkValue(t, <-healthy, 42)
 		for _, gate := range gates {
 			close(gate)
 		}
 		synctest.Wait()
 		for _, data := range got {
-			require.Len(t, data, 129)
+			checkValue(t, len(data), 129)
 			for j, value := range data {
-				require.Equal(t, byte(j), value)
+				checkValue(t, value, byte(j))
 			}
 		}
 		rx.Close()
-		require.Zero(t, rx.budget.sharedUsed)
+		checkValue(t, rx.budget.sharedUsed, 0)
 	})
 }
 
@@ -631,16 +833,20 @@ func TestDualPromotionAfterSustainedRecovery(t *testing.T) {
 		rx := New(b, false, nil, nil, func() {})
 		defer rx.Close()
 		gate := make(chan struct{})
-		require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, func(error, uint64) {}))
+		checkErr(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, func(error, uint64) {}))
 		var seq uint64
 		send := func() {
 			seq++
-			require.True(t, rx.receive(&pb.Data{ConnectID: 1, Sequence: seq, Offset: (seq - 1) * Chunk, Data: make([]byte, Chunk)}))
+			if !rx.receive(&pb.Data{ConnectID: 1, Sequence: seq, Offset: (seq - 1) * Chunk, Data: make([]byte, Chunk)}) {
+				t.Fatal("rejected valid DATA")
+			}
 		}
 		send()
 		time.Sleep(sampleInterval)
 		synctest.Wait()
-		require.True(t, dualFeedback(rx).Deliveries[0].Demoted)
+		if !dualFeedback(rx).Deliveries[0].Demoted {
+			t.Fatal("expected dualFeedback(rx).Deliveries[0].Demoted to be true")
+		}
 		close(gate)
 		synctest.Wait()
 		for i := range 4 {
@@ -650,8 +856,8 @@ func TestDualPromotionAfterSustainedRecovery(t *testing.T) {
 			time.Sleep(sampleInterval)
 			synctest.Wait()
 			batch := dualFeedback(rx)
-			require.Len(t, batch.Deliveries, 1)
-			require.Equal(t, i < 3, batch.Deliveries[0].Demoted)
+			checkValue(t, len(batch.Deliveries), 1)
+			checkValue(t, batch.Deliveries[0].Demoted, i < 3)
 		}
 	})
 }
@@ -663,21 +869,37 @@ func TestDualAbortAndLateDataReleaseOnce(t *testing.T) {
 		defer rx.Close()
 		gate := make(chan struct{})
 		defer close(gate)
-		require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, func(error, uint64) {}))
+		checkErr(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, func(error, uint64) {}))
 		frame := func(seq uint64, shared uint32) bool {
 			return rx.receive(&pb.Data{ConnectID: 1, Sequence: seq, Offset: seq - 1, Data: []byte{1}, SharedSlots: shared})
 		}
-		require.True(t, frame(1, 0))
-		require.True(t, frame(2, 1))
-		require.True(t, rx.Abort(1, context.Canceled))
-		require.True(t, frame(3, 1))
-		require.Equal(t, rx.dual.available, b.sharedUsed)
+		if !frame(1, 0) {
+			t.Fatal("rejected valid frame")
+		}
+		if !frame(2, 1) {
+			t.Fatal("rejected valid frame")
+		}
+		if !rx.Abort(1, context.Canceled) {
+			t.Fatal("rejected valid flow abort")
+		}
+		if !frame(3, 1) {
+			t.Fatal("rejected valid frame")
+		}
+		checkValue(t, b.sharedUsed, rx.dual.available)
 		unused := b.sharedUsed
-		require.False(t, rx.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: unused + 1}))
-		require.True(t, rx.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: unused}))
-		require.True(t, rx.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: unused}))
-		require.Zero(t, b.sharedUsed)
-		require.False(t, frame(4, 1))
+		if rx.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: unused + 1}) {
+			t.Fatal("accepted invalid flow control")
+		}
+		if !rx.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: unused}) {
+			t.Fatal("rejected valid flow control")
+		}
+		if !rx.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: unused}) {
+			t.Fatal("rejected valid flow control")
+		}
+		checkValue(t, b.sharedUsed, 0)
+		if frame(4, 1) {
+			t.Fatal("accepted invalid frame")
+		}
 	})
 }
 
@@ -693,13 +915,15 @@ func TestContainerMemoryLimit(t *testing.T) {
 			t.Setenv(memoryEnv, tc.raw)
 			o := newOptions(nil)
 			if tc.sharedBytes == 0 {
-				require.ErrorContains(t, o.Validate(), memoryEnv)
+				if err := o.Validate(); err == nil || !strings.Contains(err.Error(), memoryEnv) {
+					t.Fatalf("got %v, want error containing %q", err, memoryEnv)
+				}
 				o.Enabled = false
-				require.NoError(t, o.Validate())
+				checkErr(t, o.Validate())
 				return
 			}
-			require.NoError(t, o.Validate())
-			require.Equal(t, tc.sharedBytes, o.Budget().sharedLimit*Chunk)
+			checkErr(t, o.Validate())
+			checkValue(t, o.Budget().sharedLimit*Chunk, tc.sharedBytes)
 		})
 	}
 }

@@ -18,10 +18,9 @@ package dualcredit
 
 import (
 	"path"
+	"strings"
 	"testing"
 	"testing/fstest"
-
-	"github.com/stretchr/testify/require"
 )
 
 func TestCgroupMemoryLimit(t *testing.T) {
@@ -64,9 +63,9 @@ func TestCgroupMemoryLimit(t *testing.T) {
 			}
 			t.Setenv(memoryEnv, "134217728")
 			o := newOptions(root)
-			require.NoError(t, o.Validate())
+			checkErr(t, o.Validate())
 			b := o.Budget()
-			require.Equal(t, tc.want/4, (b.windowLimit+b.sharedLimit)*Chunk)
+			checkValue(t, (b.windowLimit+b.sharedLimit)*Chunk, tc.want/4)
 		})
 	}
 }
@@ -79,9 +78,11 @@ func TestCgroupLimitIgnoresInvalidFallback(t *testing.T) {
 		"cg/memory.max":       {Data: []byte("2147483648")},
 	}
 	limit, err := memoryLimit(root)
-	require.NoError(t, err)
-	require.EqualValues(t, 2<<30, limit)
+	checkErr(t, err)
+	checkValue(t, limit, 2<<30)
 	root["cg/memory.max"].Data = []byte("0")
 	_, err = memoryLimit(root)
-	require.ErrorContains(t, err, "memory.max")
+	if err == nil || !strings.Contains(err.Error(), "memory.max") {
+		t.Fatalf("got %v, want error containing %q", err, "memory.max")
+	}
 }

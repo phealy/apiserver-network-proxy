@@ -385,10 +385,16 @@ func TestTLSGroupsFlag(t *testing.T) {
 func TestDualCreditFlags(t *testing.T) {
 	opts := NewProxyRunOptions()
 	flags := opts.Flags()
-	if assert.NoError(t, flags.Parse(nil)) {
-		assert.NotNil(t, opts.DualCredit.Budget())
+	if err := flags.Parse(nil); err != nil {
+		t.Fatal(err)
 	}
-	if assert.NoError(t, flags.Parse([]string{"--credit-based-transport=false"})) {
-		assert.Nil(t, opts.DualCredit.Budget())
+	if opts.DualCredit.Budget() == nil {
+		t.Fatal("expected credit-based transport by default")
+	}
+	if err := flags.Parse([]string{"--credit-based-transport=false"}); err != nil {
+		t.Fatal(err)
+	}
+	if opts.DualCredit.Budget() != nil {
+		t.Fatal("disabled transport still has a budget")
 	}
 }

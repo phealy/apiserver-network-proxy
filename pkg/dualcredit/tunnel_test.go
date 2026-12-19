@@ -461,6 +461,9 @@ func TestDualWindowShrinkWhileFull(t *testing.T) {
 		if update(maxDualSlots+1, 0) {
 			t.Fatal("accepted invalid window update")
 		}
+		if update(0, 0) {
+			t.Fatal("accepted a zero-sized window")
+		}
 		if !update(maxDualSlots, 0) {
 			t.Fatal("rejected valid window update")
 		}
@@ -469,8 +472,8 @@ func TestDualWindowShrinkWhileFull(t *testing.T) {
 			checkErr(t, tx.Write(t.Context(), 1, frame))
 			<-wire
 		}
-		if !update(initialDualSlots, 0) {
-			t.Fatal("rejected valid window update")
+		if !update(privateSlots, 0) {
+			t.Fatal("rejected a one-slot window with DATA in flight")
 		}
 		done := make(chan error, 1)
 		go func() { done <- tx.Write(t.Context(), 1, []byte("next")) }()
@@ -827,7 +830,7 @@ func TestDualUnfairAggregateLimit(t *testing.T) {
 	})
 }
 
-func TestDualPromotionAfterSustainedRecovery(t *testing.T) {
+func TestDualGradualRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := Options{Enabled: true}.Budget()
 		rx := New(b, false, nil, nil, func() {})
@@ -858,7 +861,90 @@ func TestDualPromotionAfterSustainedRecovery(t *testing.T) {
 			batch := dualFeedback(rx)
 			checkValue(t, len(batch.Deliveries), 1)
 			checkValue(t, batch.Deliveries[0].Demoted, i < 3)
+			checkValue(t, batch.Deliveries[0].WindowSlots, uint64(1+i/3))
 		}
+		burst := func(count int, want uint64) {
+			t.Helper()
+			for range count {
+				send()
+				synctest.Wait()
+			}
+			synctest.Wait()
+			time.Sleep(sampleInterval)
+			synctest.Wait()
+			batch := dualFeedback(rx)
+			checkValue(t, len(batch.Deliveries), 1)
+			checkValue(t, batch.Deliveries[0].WindowSlots, want)
+			checkValue(t, batch.Deliveries[0].Demoted, false)
+		}
+		burst(2, 4)
+		burst(4, 8)
+		burst(8, 12)
+		burst(4, 12) // No backlog, but no throughput gain: keep the current limit.
+	})
+}
+
+func TestDualThrottledReaderKeepsSmallWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := Options{Enabled: true}.Budget()
+		wire := make(capture, 2)
+		tx := testTunnel(t, b, wire)
+		rx := New(b, false, nil, nil, func() {})
+		defer rx.Close()
+		permit := make(chan struct{})
+		defer close(permit)
+		checkErr(t, rx.Open(1, true, func([]byte, <-chan struct{}) error {
+			<-permit
+			return nil
+		}, func(error, uint64) {}))
+		send := func(shared uint32) {
+			t.Helper()
+			checkErr(t, tx.Write(t.Context(), 1, make([]byte, Chunk)))
+			d := <-wire
+			checkValue(t, d.SharedSlots, shared)
+			if !rx.receive(d) {
+				t.Fatal("rejected DATA")
+			}
+			synctest.Wait()
+		}
+		feedback := func() {
+			t.Helper()
+			if !rx.Handle(dualFeedback(tx)) || !tx.Handle(dualFeedback(rx)) {
+				t.Fatal("rejected feedback")
+			}
+		}
+		sample := func(window uint64, demoted bool) {
+			t.Helper()
+			permit <- struct{}{}
+			synctest.Wait()
+			time.Sleep(sampleInterval)
+			synctest.Wait()
+			feedback()
+			checkValue(t, tx.flows[1].tx.windowSlots, window)
+			checkValue(t, tx.flows[1].tx.stopped, demoted)
+		}
+		send(0)
+		feedback()
+		send(1)
+		sample(1, true)
+		sample(1, true)
+		for range 2 {
+			send(0)
+			sample(1, true)
+		}
+		send(0)
+		sample(2, false)
+		send(0)
+		feedback()
+		send(1)
+		sample(1, true)
+		sample(1, true)
+		for range 6 {
+			send(0)
+			sample(1, true)
+		}
+		send(0)
+		sample(2, false)
 	})
 }
 

@@ -160,11 +160,16 @@ and all ungranted shared space rejects new dials without closing existing
 connections.
 
 Each receiver samples individual downstream writes, not the user's aggregate
-bandwidth. A backlogged connection delivering less than 64 KiB in a 125 ms
-sample stops borrowing. Its queued and in-flight DATA remains charged until
-delivered or discarded on close. Writes repay borrowed slots first. Four
-consecutive samples with fast writes or positive progress and an empty
-backlog restore borrowing, even when RTT limits the private window.
+bandwidth. A connection at the initial 4 MiB window with a backlog and less
+than 64 KiB delivered in a 125 ms sample falls back to one private 4 KiB slot.
+Its queued and in-flight DATA
+remains charged until delivered or discarded on close. Writes repay borrowed
+slots first. After four samples of progress with no backlog, the receiver
+probes with a two-slot window, not the original 4 MiB window. It increases
+the window gradually when more credit improves completed writes. If the
+backlog persists without more delivery, it halves the window and backs off
+before probing again. This allows a high-RTT reader to recover without
+repeatedly granting a large window to a throttled reader.
 Eligible senders compete for available credits one frame at a time.
 This isolates stalls; it does not
 enforce a rate limit or guarantee a fair split between streams.

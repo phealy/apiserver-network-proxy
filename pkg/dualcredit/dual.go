@@ -46,13 +46,13 @@ type dualWindow struct {
 }
 
 type dualReceiver struct {
-	debt, delivered uint64
-	windowSlots     uint64
-	drainSequence   uint64
-	update          *list.Element
-	sample          *time.Timer
-	written         uint64
-	fast            int
+	debt, delivered   uint64
+	windowSlots       uint64
+	drainSequence     uint64
+	update            *list.Element
+	sample            *time.Timer
+	written, previous uint64
+	fast, probeDelay  int
 }
 
 func (t *Tunnel) dualSpace(s *sender) (private, total uint64) {
@@ -178,7 +178,7 @@ func (t *Tunnel) handleDual(c *pb.FlowControl) bool {
 		t.wakeBorrowers()
 	}
 	for _, u := range c.Deliveries {
-		if u == nil || u.WindowSlots < initialDualSlots || u.WindowSlots > maxDualSlots {
+		if u == nil || u.WindowSlots < privateSlots || u.WindowSlots > maxDualSlots {
 			return false
 		}
 		f := t.flows[u.ConnectID]
@@ -262,40 +262,66 @@ func (t *Tunnel) sampleDual(f *flow) {
 		return
 	}
 	r := &f.rx
-	// A single private slot can be RTT-limited even with a fast reader.
-	fast := r.written >= 64<<10 || (r.stopped && r.occupied == 0 && r.written > 0)
-	if fast {
-		r.fast++
-	} else {
-		r.fast = 0
-	}
-	if !r.stopped && !fast && r.occupied != 0 {
-		r.stopped = true
-		klog.V(3).InfoS("Dual credit demotion", "agent", t.agent, "id", f.id, "occupiedSlots", r.occupied, "borrowedSlots", r.debt)
-		t.queueDual(f)
-	} else if r.stopped && r.fast >= 4 {
-		r.stopped = false
-		klog.V(3).InfoS("Dual credit promotion", "agent", t.agent, "id", f.id)
-		t.queueDual(f)
-		t.refillDual(r.windowSlots)
-	}
-	// Grow on sustained delivery, not arrivals. Only new DATA draws a larger
-	// tunnel grant, so a burst that has already ended cannot pin extra credit.
 	previous := r.windowSlots
-	switch {
-	case r.stopped:
-		r.windowSlots = initialDualSlots
-	case r.fast >= 2 && r.written >= previous*Chunk/2:
-		r.windowSlots = min(previous*2, maxDualSlots)
-	case r.written < previous*Chunk/8:
-		r.windowSlots = max(previous/2, initialDualSlots)
+	if r.stopped {
+		// An empty backlog under one private slot only warrants a small probe.
+		if r.written > 0 && r.occupied == 0 {
+			r.fast++
+		} else {
+			r.fast = 0
+		}
+		if r.fast >= max(4, r.probeDelay) {
+			r.stopped = false
+			r.windowSlots = 2
+			r.previous = r.written
+			r.fast = 0
+			klog.V(3).InfoS("Dual credit promotion", "agent", t.agent, "id", f.id, "windowSlots", r.windowSlots)
+		}
+	} else if previous < initialDualSlots {
+		switch {
+		case r.occupied != 0 && r.written <= r.previous:
+			r.windowSlots = max(privateSlots, previous/2)
+			if r.windowSlots == privateSlots {
+				r.stopped = true
+				r.probeDelay = min(64, max(4, r.probeDelay*2))
+				r.fast = 0
+			}
+		case r.written > r.previous && r.written >= previous*Chunk:
+			r.windowSlots = min(initialDualSlots, previous+min(previous, 4))
+		}
+		r.previous = r.written
+	} else {
+		// Start large for new flows; keep the existing bulk-transfer window
+		// scaling once a recovering flow has earned its way back to 4 MiB.
+		fast := r.written >= 64<<10
+		if fast {
+			r.fast++
+		} else {
+			r.fast = 0
+		}
+		switch {
+		case !fast && r.occupied != 0:
+			r.stopped = true
+			r.windowSlots = privateSlots
+			r.fast = 0
+			r.probeDelay = 4
+			klog.V(3).InfoS("Dual credit demotion", "agent", t.agent, "id", f.id, "occupiedSlots", r.occupied, "borrowedSlots", r.debt)
+		case r.fast >= 2 && r.written >= previous*Chunk/2:
+			r.windowSlots = min(previous*2, maxDualSlots)
+		case r.written < previous*Chunk/8:
+			r.windowSlots = max(previous/2, initialDualSlots)
+		}
 	}
 	if r.windowSlots != previous {
 		t.queueDual(f)
+		if !r.stopped && previous < initialDualSlots && r.windowSlots > previous {
+			t.refillDual(r.windowSlots)
+		}
 	}
 	keepSampling := r.windowSlots > initialDualSlots || r.written >= initialDualSlots*Chunk/2
+	progress := r.written > 0
 	r.written = 0
-	if !keepSampling && r.occupied == 0 && (!r.stopped || !fast) {
+	if !keepSampling && r.occupied == 0 && (!r.stopped || !progress) {
 		r.sample = nil
 		r.fast = 0
 		return

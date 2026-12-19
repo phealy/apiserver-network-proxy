@@ -64,7 +64,7 @@ type flow struct {
 	changed    chan struct{}
 	tx         sender
 	rx         receiver
-	deliver    func([]byte) error
+	deliver    func([]byte, <-chan struct{}) error
 	endpoint   net.Conn
 	sendQueue  func() (int, error)
 	lastQueued int
@@ -112,7 +112,7 @@ func (t *Tunnel) Run() {
 	}
 }
 
-func (t *Tunnel) Open(id int64, ready bool, deliver func([]byte) error, end func(error, uint64)) error {
+func (t *Tunnel) Open(id int64, ready bool, deliver func([]byte, <-chan struct{}) error, end func(error, uint64)) error {
 	return t.open(id, ready, deliver, nil, end)
 }
 
@@ -122,7 +122,7 @@ func (t *Tunnel) OpenEndpoint(id int64, ready bool, conn net.Conn, end func(erro
 
 var ErrWindowLimit = errors.New("flow-control receive window budget exhausted")
 
-func (t *Tunnel) open(id int64, ready bool, deliver func([]byte) error, endpoint net.Conn, end func(error, uint64)) error {
+func (t *Tunnel) open(id int64, ready bool, deliver func([]byte, <-chan struct{}) error, endpoint net.Conn, end func(error, uint64)) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed || id <= 0 || t.flows[id] != nil {
@@ -220,13 +220,19 @@ func (t *Tunnel) remove(f *flow, err error) {
 	if f.rx.update != nil && err != nil {
 		t.dual.dirty.Remove(f.rx.update)
 	}
+	// A write in progress can outlive the flow. Drop its backlog before
+	// making the slots available to another connection.
+	close(f.done)
+	f.rx.burst = nil
+	close(f.rx.queue)
+	for range f.rx.queue {
+	}
 	t.releaseShared(f.rx.debt)
 	if b := t.budget; b.windowLimit != 0 {
 		b.mu.Lock()
 		b.windowSlots -= windowCost
 		b.mu.Unlock()
 	}
-	close(f.done)
 	if f.timer != nil {
 		f.timer.Stop()
 	}

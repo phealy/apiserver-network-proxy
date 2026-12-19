@@ -273,7 +273,8 @@ type httpConnectStream struct {
 
 	// dialRequested records that the synthetic DIAL_REQ has been handed to the
 	// caller. Every later Recv reads tunnel bytes.
-	dialRequested bool
+	dialRequested  bool
+	uploadFinished bool
 
 	// connected is closed by Send once a successful DIAL_RSP has assigned
 	// connectID. Recv must not build a DATA packet before that, because tunnel
@@ -364,6 +365,11 @@ func (h *httpConnectStream) Recv() (*client.Packet, error) {
 	}
 
 	if h.dual != nil {
+		if h.uploadFinished {
+			// Keep the stream registered until the agent acknowledges the close.
+			<-h.closed
+			return nil, io.EOF
+		}
 		// Don't queue copies ahead of the single staged read.
 		err := h.dual.CopyFrom(h.ctx, h.connectID, h.conn, func(buf []byte) (int, error) {
 			n, err := h.bufrw.Read(buf)
@@ -374,6 +380,10 @@ func (h *httpConnectStream) Recv() (*client.Packet, error) {
 		})
 		if h.isClosed() {
 			return nil, io.EOF
+		}
+		if err == io.EOF {
+			h.uploadFinished = true
+			return newCloseRequestPacket(h.connectID), nil
 		}
 		return nil, err
 	}

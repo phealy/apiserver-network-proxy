@@ -34,6 +34,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -263,6 +264,60 @@ func TestDualCreditHTTPBlockedClient(t *testing.T) {
 	require.NoError(t, blocked.Close())
 	require.Eventually(t, func() bool { return establishedCount(s) == 1 }, dialTestTimeout, time.Millisecond)
 	checkFlow(t, conn, peer, []byte("healthy after abort"))
+}
+
+func TestDualCreditHTTPUploadEOF(t *testing.T) {
+	s, l := transportFixture(t, "dual", "dual")
+	front := httptest.NewServer(&Tunnel{Server: s})
+	t.Cleanup(front.Close)
+	conn, peer := dualCreditHTTPPair(t, front, l)
+	want := bytes.Repeat([]byte("final upload block"), 8193)
+	_, err := conn.Write(want)
+	require.NoError(t, err)
+	require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(dialTestTimeout)))
+	got, err := io.ReadAll(peer)
+	require.NoError(t, err)
+	require.Equal(t, len(want), len(got))
+	require.True(t, bytes.Equal(want, got))
+	_, err = conn.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	require.Zero(t, establishedCount(s))
+}
+
+func TestDualCreditGRPCDeliveryStopsWithFlow(t *testing.T) {
+	for _, size := range []int{0, 1} {
+		t.Run(fmt.Sprintf("queue-%d", size), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stream := &grpcTestFrontend{ctx: t.Context(), sent: make(chan *client.Packet, 2)}
+				g := &grpcFrontendStream{ProxyService_ProxyServer: stream, writeCh: make(chan frontendWrite, size), closed: make(chan struct{}), writerDone: make(chan struct{})}
+				c := &ProxyClientConnection{frontend: &Frontend{stream: g}, backend: &Backend{}}
+				p := &client.Packet{Type: client.PacketType_DATA}
+				stopped := make(chan struct{})
+				result := make(chan error, 1)
+				go func() { result <- g.sendAndWait(c, p, stopped) }()
+				synctest.Wait()
+				require.Empty(t, result)
+				require.Len(t, g.writeCh, size)
+				close(stopped)
+				synctest.Wait()
+				require.Len(t, result, 1)
+				require.ErrorIs(t, <-result, net.ErrClosed)
+				if size > 0 {
+					queued := <-g.writeCh
+					require.Nil(t, queued.delivery.packet.Load())
+					g.writeCh <- queued
+				}
+				require.False(t, g.isClosed())
+				go g.serveFrontendWrites()
+				next := &client.Packet{Type: client.PacketType_DATA, Payload: &client.Packet_Data{Data: &client.Data{ConnectID: 2}}}
+				require.NoError(t, g.sendAndWait(c, next, make(chan struct{})))
+				g.drain()
+				require.Len(t, stream.sent, 1)
+				require.Same(t, next, <-stream.sent)
+			})
+		})
+	}
 }
 
 func TestDualCreditGRPCStalledAndGracefulClose(t *testing.T) {

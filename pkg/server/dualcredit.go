@@ -136,26 +136,13 @@ func samePeer(a, b context.Context) bool {
 
 func (s *ProxyServer) openDualCredit(b *Backend, c *ProxyClientConnection, pkt *client.Packet) {
 	id := c.connectID
-	deliver := func(data []byte) error {
+	deliver := func(data []byte, stopped <-chan struct{}) error {
 		if dst, ok := c.frontend.stream.(*serverConn); ok {
 			return dst.consume(data)
 		}
 		p := &client.Packet{Type: client.PacketType_DATA, Payload: &client.Packet_Data{Data: &client.Data{ConnectID: id, Data: data}}}
 		if dst, ok := c.frontend.stream.(*grpcFrontendStream); ok {
-			done := make(chan struct{})
-			dst.completed.Store(p, done)
-			defer dst.completed.Delete(p)
-			if err := c.send(p); err != nil {
-				return err
-			}
-			select {
-			case <-done:
-				return nil
-			case <-dst.closed:
-				return net.ErrClosed
-			case <-b.Done():
-				return net.ErrClosed
-			}
+			return dst.sendAndWait(c, p, stopped)
 		}
 		return c.send(p)
 	}

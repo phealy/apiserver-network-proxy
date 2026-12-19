@@ -23,7 +23,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/klog/v2"
 
-	"sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server/metrics"
 )
 
@@ -42,8 +41,10 @@ type frontendWriteQueueMetrics struct {
 // packets or disconnecting a slow client, until there is room or closed is
 // closed. This delays, rather than eliminates, head-of-line blocking of the
 // shared agent receive loop. logKV identifies the frontend in logs.
-func enqueueFrontendWrite(writeCh chan<- *client.Packet, closed <-chan struct{}, state *frontendWriteQueueMetrics, pkt *client.Packet, logKV ...any) error {
+func enqueueFrontendWrite[T any](writeCh chan<- T, closed, stopped <-chan struct{}, state *frontendWriteQueueMetrics, pkt T, logKV ...any) error {
 	select {
+	case <-stopped:
+		return net.ErrClosed
 	case <-closed:
 		return net.ErrClosed
 	default:
@@ -51,8 +52,10 @@ func enqueueFrontendWrite(writeCh chan<- *client.Packet, closed <-chan struct{},
 
 	select {
 	case writeCh <- pkt:
-		state.update(writeCh)
+		updateFrontendQueue(state, writeCh)
 		return nil
+	case <-stopped:
+		return net.ErrClosed
 	case <-closed:
 		return net.ErrClosed
 	default:
@@ -65,16 +68,18 @@ func enqueueFrontendWrite(writeCh chan<- *client.Packet, closed <-chan struct{},
 
 	select {
 	case writeCh <- pkt:
-		state.update(writeCh)
+		updateFrontendQueue(state, writeCh)
 		return nil
+	case <-stopped:
+		return net.ErrClosed
 	case <-closed:
 		return net.ErrClosed
 	}
 }
 
-// update publishes whether writeCh is full. Call it after every send to or
+// updateFrontendQueue publishes whether writeCh is full. Call it after every send to or
 // receive from writeCh.
-func (state *frontendWriteQueueMetrics) update(writeCh chan<- *client.Packet) {
+func updateFrontendQueue[T any](state *frontendWriteQueueMetrics, writeCh chan<- T) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.stopped {

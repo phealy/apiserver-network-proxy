@@ -94,7 +94,7 @@ func (a *Client) dualCreditDial(req *client.DialRequest) {
 	start := time.Now()
 	conn, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, req.Protocol, req.Address)
 	if err != nil {
-		metrics.Metrics.ObserveDialFailure(metrics.DialFailureUnknown)
+		metrics.Metrics.ObserveDialFailure(dialFailureReason(err))
 		resp.Error = err.Error()
 		if a.Send(pkt) != nil {
 			a.flow.Close()

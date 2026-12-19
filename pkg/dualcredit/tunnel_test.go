@@ -39,7 +39,7 @@ func testTunnel(t *testing.T, b *Budget, wire capture) *Tunnel {
 	t.Helper()
 	tun := New(b, false, wire, nil, func() {})
 	t.Cleanup(tun.Close)
-	require.NoError(t, tun.Open(1, true, func([]byte) error { return nil }, func(error, uint64) {}))
+	require.NoError(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {}))
 	return tun
 }
 
@@ -73,9 +73,14 @@ func TestDefaultStallTimeoutReclaimsBorrowedCredits(t *testing.T) {
 		block := make(chan struct{})
 		defer close(block)
 		ended := make(chan error, 1)
-		require.NoError(t, tun.Open(1, true, func([]byte) error { <-block; return nil }, func(err error, _ uint64) { ended <- err }))
+		require.NoError(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { <-block; return nil }, func(err error, _ uint64) { ended <- err }))
+		f := tun.flows[1]
 		require.True(t, tun.receive(&pb.Data{ConnectID: 1, Sequence: 1, Data: []byte{1}}))
+		synctest.Wait()
 		require.True(t, tun.receive(&pb.Data{ConnectID: 1, Sequence: 2, Offset: 1, SharedSlots: 1, Data: []byte{2}}))
+		require.True(t, tun.receive(&pb.Data{ConnectID: 1, Sequence: 3, Offset: 2, SharedSlots: 1, Data: []byte{3}}))
+		require.Len(t, f.rx.queue, 1)
+		require.Len(t, f.rx.burst, 1)
 		require.True(t, tun.Handle(&pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, ReturnedTotal: tun.dual.available}))
 		time.Sleep(59 * time.Second)
 		synctest.Wait()
@@ -83,11 +88,13 @@ func TestDefaultStallTimeoutReclaimsBorrowedCredits(t *testing.T) {
 		b.mu.Lock()
 		held := b.sharedUsed
 		b.mu.Unlock()
-		require.EqualValues(t, 1, held)
+		require.EqualValues(t, 2, held)
 		time.Sleep(time.Second)
 		synctest.Wait()
 		require.Len(t, ended, 1)
 		require.ErrorIs(t, <-ended, context.DeadlineExceeded)
+		require.Empty(t, f.rx.queue)
+		require.Nil(t, f.rx.burst)
 		require.Zero(t, b.sharedUsed)
 	})
 }
@@ -104,7 +111,7 @@ func TestFlowStallTimeout(t *testing.T) {
 		deliver := make(chan struct{})
 		defer close(deliver)
 		ended := make(chan error, 1)
-		require.NoError(t, tun.Open(1, true, func([]byte) error { <-deliver; return nil }, func(err error, _ uint64) { ended <- err }))
+		require.NoError(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { <-deliver; return nil }, func(err error, _ uint64) { ended <- err }))
 		time.Sleep(time.Minute)
 		require.Empty(t, ended, "idle connections should not expire")
 		for i := range uint64(2) {
@@ -172,7 +179,7 @@ func TestDualEndpointEOFWhileWriteCompletes(t *testing.T) {
 		defer rx.Close()
 		written := make(chan struct{})
 		ended := make(chan error, 1)
-		require.NoError(t, rx.Open(1, true, func([]byte) error {
+		require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error {
 			<-written
 			return nil
 		}, func(err error, _ uint64) { ended <- err }))
@@ -391,7 +398,7 @@ func TestDualAdaptiveFrameRequiresSharedCredit(t *testing.T) {
 	b := Options{Enabled: true}.Budget()
 	rx := New(b, false, nil, nil, func() {})
 	defer rx.Close()
-	require.NoError(t, rx.Open(1, true, func([]byte) error { return nil }, func(error, uint64) {}))
+	require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {}))
 	require.False(t, rx.receive(&pb.Data{
 		ConnectID: 1, Sequence: 1,
 		Data: make([]byte, Chunk+1),
@@ -410,7 +417,7 @@ func TestDualPrivateProgressWithSharedSlotsPinned(t *testing.T) {
 		gate := make(chan struct{})
 		defer close(gate)
 		end := func(error, uint64) {}
-		require.NoError(t, rx.Open(1, true, func([]byte) error { <-gate; return nil }, end))
+		require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, end))
 		for range 2 {
 			require.NoError(t, tx.Write(t.Context(), 1, []byte("blocked")))
 			require.True(t, rx.receive(<-wire))
@@ -420,7 +427,7 @@ func TestDualPrivateProgressWithSharedSlotsPinned(t *testing.T) {
 		require.EqualValues(t, 1, rx.flows[1].rx.debt)
 		require.NoError(t, tx.Open(2, true, nil, end))
 		var got bytes.Buffer
-		require.NoError(t, rx.Open(2, true, func(p []byte) error { _, err := got.Write(p); return err }, end))
+		require.NoError(t, rx.Open(2, true, func(p []byte, _ <-chan struct{}) error { _, err := got.Write(p); return err }, end))
 		want := bytes.Repeat([]byte("a"), 2*Chunk+1)
 		done := make(chan error, 1)
 		go func() { done <- tx.Write(t.Context(), 2, want) }()
@@ -447,7 +454,7 @@ func TestDualWindowsBorrowAcrossTunnels(t *testing.T) {
 		defer first.Close()
 		defer second.Close()
 		open := func(tun *Tunnel, id int64) error {
-			return tun.Open(id, true, func([]byte) error { return nil }, func(error, uint64) {})
+			return tun.Open(id, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {})
 		}
 		// Eight two-slot windows fit in the protected quarter of 64 slots.
 		require.NoError(t, open(first, 1))
@@ -481,7 +488,7 @@ func TestDualDemotionKeepsInFlightData(t *testing.T) {
 		defer rx.Close()
 		read := make(chan struct{})
 		var delivered []byte
-		require.NoError(t, rx.Open(1, true, func(p []byte) error {
+		require.NoError(t, rx.Open(1, true, func(p []byte, _ <-chan struct{}) error {
 			<-read
 			delivered = append(delivered, p...)
 			return nil
@@ -551,7 +558,7 @@ func TestDualUnfairAggregateLimit(t *testing.T) {
 			id := int64(i + 1)
 			gates[i] = make(chan struct{})
 			require.NoError(t, tx.Open(id, true, nil, end))
-			require.NoError(t, rx.Open(id, true, func(p []byte) error {
+			require.NoError(t, rx.Open(id, true, func(p []byte, _ <-chan struct{}) error {
 				<-gates[i]
 				got[i] = append(got[i], p[0])
 				return nil
@@ -600,7 +607,7 @@ func TestDualUnfairAggregateLimit(t *testing.T) {
 		require.Zero(t, tx.dual.unused)
 		require.NoError(t, tx.Open(5, true, nil, end))
 		healthy := make(chan byte, 1)
-		require.NoError(t, rx.Open(5, true, func(p []byte) error { healthy <- p[0]; return nil }, end))
+		require.NoError(t, rx.Open(5, true, func(p []byte, _ <-chan struct{}) error { healthy <- p[0]; return nil }, end))
 		send(5, 42)
 		require.EqualValues(t, 42, <-healthy)
 		for _, gate := range gates {
@@ -624,7 +631,7 @@ func TestDualPromotionAfterSustainedRecovery(t *testing.T) {
 		rx := New(b, false, nil, nil, func() {})
 		defer rx.Close()
 		gate := make(chan struct{})
-		require.NoError(t, rx.Open(1, true, func([]byte) error { <-gate; return nil }, func(error, uint64) {}))
+		require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, func(error, uint64) {}))
 		var seq uint64
 		send := func() {
 			seq++
@@ -656,7 +663,7 @@ func TestDualAbortAndLateDataReleaseOnce(t *testing.T) {
 		defer rx.Close()
 		gate := make(chan struct{})
 		defer close(gate)
-		require.NoError(t, rx.Open(1, true, func([]byte) error { <-gate; return nil }, func(error, uint64) {}))
+		require.NoError(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, func(error, uint64) {}))
 		frame := func(seq uint64, shared uint32) bool {
 			return rx.receive(&pb.Data{ConnectID: 1, Sequence: seq, Offset: seq - 1, Data: []byte{1}, SharedSlots: shared})
 		}

@@ -83,7 +83,7 @@ func (t *Tunnel) drain(f *flow) {
 
 func (f *flow) write(data []byte) (int, error) {
 	if f.endpoint == nil {
-		return len(data), f.deliver(data)
+		return len(data), f.deliver(data, f.done)
 	}
 	n, err := f.endpoint.Write(data)
 	if err == nil && n != len(data) {

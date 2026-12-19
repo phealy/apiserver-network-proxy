@@ -18,6 +18,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,6 +45,13 @@ import (
 )
 
 const dialTimeout = 5 * time.Second
+
+func dialFailureReason(err error) metrics.DialFailureReason {
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return metrics.DialFailureTimeout
+	}
+	return metrics.DialFailureUnknown
+}
 
 // endpointConn tracks a connection from agent to node network.
 type endpointConn struct {
@@ -490,11 +498,7 @@ func (a *Client) Serve() {
 				start := time.Now()
 				conn, err := net.DialTimeout(dialReq.Protocol, dialReq.Address, dialTimeout)
 				if err != nil {
-					reason := metrics.DialFailureUnknown
-					if neterr, ok := err.(net.Error); ok && neterr.Timeout() {
-						reason = metrics.DialFailureTimeout
-					}
-					metrics.Metrics.ObserveDialFailure(reason)
+					metrics.Metrics.ObserveDialFailure(dialFailureReason(err))
 					// Do not log agent errors for remote unavailable.
 					klog.V(1).InfoS("error dialing backend", "error", err, "dialID", dialReq.Random, "connectionID", connID, "dialAddress", dialReq.Address)
 					dialResp.GetDialResponse().Error = err.Error()

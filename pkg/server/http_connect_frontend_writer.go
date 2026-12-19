@@ -25,7 +25,7 @@ import (
 )
 
 func (h *httpConnectStream) enqueueWrite(pkt *client.Packet) error {
-	return enqueueFrontendWrite(h.writeCh, h.closed, &h.writeMetrics, pkt, "host", h.host, "connectionID", h.connectID)
+	return enqueueFrontendWrite(h.writeCh, h.closed, nil, &h.writeMetrics, pkt, "host", h.host, "connectionID", h.connectID)
 }
 
 // serveFrontendWrites owns established socket writes. The HTTP handshake is
@@ -44,7 +44,7 @@ func (h *httpConnectStream) serveFrontendWrites() {
 
 		select {
 		case pkt := <-h.writeCh:
-			h.writeMetrics.update(h.writeCh)
+			updateFrontendQueue(&h.writeMetrics, h.writeCh)
 			if pkt.Type == client.PacketType_CLOSE_RSP {
 				return
 			}

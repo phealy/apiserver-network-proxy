@@ -39,13 +39,24 @@ func (t *Tunnel) Handle(c *pb.FlowControl) bool {
 	if c == nil {
 		return false
 	}
-	if c.Kind != pb.FlowControl_READY {
-		return t.handleDual(c)
+	if c.Kind != pb.FlowControl_READY && !t.handleDual(c) {
+		return false
 	}
-	if f := t.flows[c.ConnectID]; f != nil {
-		f.tx.ready = true
-		t.watch(f)
-		f.signal()
+	if c.Kind == pb.FlowControl_READY {
+		if f := t.flows[c.ConnectID]; f != nil {
+			f.tx.ready = true
+			t.watch(f)
+			f.signal()
+		}
+	}
+	if c.EchoSentAtUnixNano != 0 && c.EchoSentAtUnixNano == t.probeStamp && !t.probeStarted.IsZero() {
+		t.observeResponse(time.Since(t.probeStarted))
+		t.probeStamp = 0
+		t.probeStarted = time.Time{}
+	}
+	if c.SentAtUnixNano != 0 {
+		t.dual.echo = c.SentAtUnixNano
+		t.queueDual(nil)
 	}
 	return true
 }

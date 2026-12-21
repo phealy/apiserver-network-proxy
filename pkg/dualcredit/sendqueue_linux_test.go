@@ -52,9 +52,9 @@ func TestDualSocketDrainExtendsBothDeadlinesWithoutReturningCredits(t *testing.T
 	synctest.Test(t, func(t *testing.T) {
 		opts := Options{Enabled: true, StallTimeout: time.Minute}
 		wire := make(capture, 1)
-		tx := New(opts.Budget(), true, wire, nil, func() {})
+		tx := New(opts.Budget(), true, "test-peer", wire, nil, func() {})
 		defer tx.Close()
-		rx := New(opts.Budget(), false, nil, nil, func() {})
+		rx := New(opts.Budget(), false, "test-peer", nil, nil, func() {})
 		defer rx.Close()
 		socket := &blockedSocket{writer, make(chan struct{})}
 		defer close(socket.unblock)

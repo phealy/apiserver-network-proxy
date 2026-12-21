@@ -1229,7 +1229,11 @@ func (s *ProxyServer) serveRecvBackend(backend *Backend, agentID string, recvCh 
 				pkt.GetCloseResponse().Error = io.ErrUnexpectedEOF.Error()
 			}
 			if err := frontend.send(pkt); err != nil {
-				klog.ErrorS(err, "CLOSE_RSP to frontend failed", "agentID", agentID)
+				if errors.Is(err, net.ErrClosed) {
+					klog.V(3).InfoS("CLOSE_RSP to closed frontend", "agentID", agentID)
+				} else {
+					klog.ErrorS(err, "CLOSE_RSP to frontend failed", "agentID", agentID)
+				}
 			}
 		}
 	}()

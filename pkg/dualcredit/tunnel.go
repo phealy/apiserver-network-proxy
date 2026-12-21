@@ -53,6 +53,10 @@ type Tunnel struct {
 	seq, received uint64
 	feedback      []feedback
 	agent         bool
+	peerID        string
+	probeStamp    uint64
+	probeStarted  time.Time
+	lastProbe     time.Time
 	aborts        map[int64]bool
 	overflow      bool
 	wake          chan struct{}
@@ -89,13 +93,15 @@ func (f *flow) wait() <-chan struct{} {
 
 var errProtocol = errors.New("invalid dual-credit flow control")
 
-func New(b *Budget, agent bool, stream DataStream, control func(*pb.Packet) error, fail func()) *Tunnel {
+func New(b *Budget, agent bool, peerID string, stream DataStream, control func(*pb.Packet) error, fail func()) *Tunnel {
 	klog.V(2).InfoS("Paired dual-credit tunnel", "agent", agent, "sharedLimitSlots", b.sharedLimit, "windowReserveSlots", b.windowLimit)
-	return &Tunnel{
-		budget: b, agent: agent, stream: stream, control: control, fail: fail,
+	t := &Tunnel{
+		budget: b, agent: agent, peerID: peerID, stream: stream, control: control, fail: fail,
 		aborts: make(map[int64]bool), flows: make(map[int64]*flow),
 		done: make(chan struct{}), writer: make(chan struct{}, 1), wake: make(chan struct{}, 1),
 	}
+	t.retainPeer()
+	return t
 }
 
 func (t *Tunnel) Run() {
@@ -184,6 +190,7 @@ func (t *Tunnel) Close() {
 	for _, f := range t.flows {
 		t.remove(f, io.ErrUnexpectedEOF)
 	}
+	t.forgetPeer()
 	t.mu.Unlock()
 	t.fail()
 }
@@ -212,6 +219,10 @@ func (t *Tunnel) remove(f *flow, err error) {
 		klog.V(2).InfoS("Dual-credit connection terminated", "err", err, "agent", t.agent, "id", f.id)
 	}
 	delete(t.flows, f.id)
+	if f.rx.stopped {
+		side, peer := t.metricLabels()
+		demotedFlows.WithLabelValues(side, peer).Dec()
+	}
 	if f.rx.sample != nil {
 		f.rx.sample.Stop()
 	}
@@ -293,6 +304,8 @@ func (t *Tunnel) watch(f *flow) {
 			return
 		}
 		t.remove(f, context.DeadlineExceeded)
+		side, peer := t.metricLabels()
+		windowEvents.WithLabelValues(side, peer, "stall_timeout").Inc()
 	})
 	f.timer = timer
 }
@@ -409,6 +422,17 @@ func (t *Tunnel) sendFeedback() {
 			var pkt *pb.Packet
 			switch {
 			case c != nil:
+				t.mu.Lock()
+				now := time.Now()
+				if t.probeStarted.IsZero() || now.Sub(t.probeStarted) >= 30*time.Second {
+					if now.Sub(t.lastProbe) >= 5*time.Second {
+						t.probeStamp = uint64(now.UnixNano())
+						t.probeStarted = now
+						t.lastProbe = now
+						c.SentAtUnixNano = t.probeStamp
+					}
+				}
+				t.mu.Unlock()
 				pkt = &pb.Packet{Type: pb.PacketType_FLOW_CONTROL, Payload: &pb.Packet_FlowControl{FlowControl: c}}
 			case t.agent:
 				pkt = &pb.Packet{Type: pb.PacketType_CLOSE_RSP, Payload: &pb.Packet_CloseResponse{CloseResponse: &pb.CloseResponse{ConnectID: record.abort, Abort: true, Error: "dual-credit connection aborted"}}}

@@ -60,7 +60,7 @@ func (a *Client) pair(ctx context.Context) error {
 	if !slices.Equal(reply.Get(header.TunnelID), ids) || !slices.Equal(reply.Get(header.FlowProtocol), selected) {
 		return errors.New("missing dual-credit pairing confirmation")
 	}
-	a.flow = dualcredit.New(a.cs.dualCreditBudget, true, data, a.Send, func() { a.cs.removeClient(a) })
+	a.flow = dualcredit.New(a.cs.dualCreditBudget, true, a.serverID, data, a.Send, func() { a.cs.removeClient(a) })
 	return nil
 }
 

@@ -27,7 +27,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/spf13/pflag"
+	"google.golang.org/protobuf/proto"
 	pb "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client"
 )
 
@@ -50,9 +53,116 @@ type capture chan *pb.Data
 func (c capture) Send(d *pb.Data) error   { c <- d; return nil }
 func (c capture) Recv() (*pb.Data, error) { return nil, io.EOF }
 
+func controlSamples(t *testing.T, side, peer string) uint64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	checkErr(t, err)
+	for _, family := range families {
+		if family.GetName() != "konnectivity_network_proxy_dual_credit_control_response_seconds" {
+			continue
+		}
+		for _, metric := range family.Metric {
+			labels := map[string]string{}
+			for _, label := range metric.Label {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["side"] == side && labels["peer_id"] == peer {
+				return metric.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+	return 0
+}
+
+func TestDualCloseDropsPeerMetrics(t *testing.T) {
+	for _, side := range []string{"server", "agent"} {
+		peer := "metric-close-" + side
+		tun := New(newOptions(nil).Budget(), side == "agent", peer, nil, nil, func() {})
+		replacement := New(newOptions(nil).Budget(), side == "agent", peer, nil, nil, func() {})
+		windowEvents.WithLabelValues(side, peer, "demoted").Inc()
+		windowSlots.WithLabelValues(side, peer).Observe(1)
+		demotedFlows.WithLabelValues(side, peer).Inc()
+		creditShortfalls.WithLabelValues(side, peer).Inc()
+		controlResponse.WithLabelValues(side, peer).Observe(0.01)
+		tun.Close()
+		if controlSamples(t, side, peer) != 1 {
+			t.Errorf("closing one tunnel removed metrics for connected %s", peer)
+		}
+		replacement.Close()
+		families, err := prometheus.DefaultGatherer.Gather()
+		checkErr(t, err)
+		for _, family := range families {
+			if !strings.HasPrefix(family.GetName(), "konnectivity_network_proxy_dual_credit_") {
+				continue
+			}
+			for _, metric := range family.Metric {
+				for _, label := range metric.Label {
+					if label.GetName() == "peer_id" && label.GetValue() == peer {
+						t.Errorf("%s retained metrics for closed %s", family.GetName(), peer)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestControlEchoMeasuresPeerResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		serverBefore := controlSamples(t, "server", "test-agent-echo")
+		agentBefore := controlSamples(t, "agent", "test-server-echo")
+		serverPackets := make(chan *pb.Packet, 2)
+		agentPackets := make(chan *pb.Packet, 2)
+		server := New(newOptions(nil).Budget(), false, "test-agent-echo", nil, func(p *pb.Packet) error {
+			serverPackets <- p
+			return nil
+		}, func() {})
+		agent := New(newOptions(nil).Budget(), true, "test-server-echo", nil, func(p *pb.Packet) error {
+			agentPackets <- p
+			return nil
+		}, func() {})
+		defer server.Close()
+		defer agent.Close()
+		go server.sendFeedback()
+		go agent.sendFeedback()
+		checkErr(t, server.Open(1, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {}))
+		server.Ready(1)
+		first := <-serverPackets
+		wire, err := proto.Marshal(first)
+		checkErr(t, err)
+		first = new(pb.Packet)
+		checkErr(t, proto.Unmarshal(wire, first))
+		if first.GetFlowControl().SentAtUnixNano == 0 || !agent.Handle(first.GetFlowControl()) {
+			t.Fatal("agent did not accept timestamped READY")
+		}
+		echo := <-agentPackets
+		wire, err = proto.Marshal(echo)
+		checkErr(t, err)
+		echo = new(pb.Packet)
+		checkErr(t, proto.Unmarshal(wire, echo))
+		if echo.GetFlowControl().EchoSentAtUnixNano != first.GetFlowControl().SentAtUnixNano {
+			t.Fatal("agent did not echo the server timestamp")
+		}
+		if !server.Handle(echo.GetFlowControl()) {
+			t.Fatal("server did not accept echo")
+		}
+		reply := <-serverPackets
+		if reply.GetFlowControl().EchoSentAtUnixNano != echo.GetFlowControl().SentAtUnixNano ||
+			reply.GetFlowControl().SentAtUnixNano != 0 || !agent.Handle(reply.GetFlowControl()) {
+			t.Fatal("server did not echo the agent timestamp without starting another probe")
+		}
+		if !server.Handle(echo.GetFlowControl()) {
+			t.Fatal("server rejected duplicate feedback")
+		}
+		checkValue(t, controlSamples(t, "server", "test-agent-echo"), serverBefore+1)
+		checkValue(t, controlSamples(t, "agent", "test-server-echo"), agentBefore+1)
+		agent.Close()
+		checkValue(t, controlSamples(t, "agent", "test-server-echo"), uint64(0))
+	})
+}
+
 func testTunnel(t *testing.T, b *Budget, wire capture) *Tunnel {
 	t.Helper()
-	tun := New(b, false, wire, nil, func() {})
+	tun := New(b, false, "test-peer", wire, nil, func() {})
 	t.Cleanup(tun.Close)
 	checkErr(t, tun.Open(1, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {}))
 	return tun
@@ -85,7 +195,7 @@ func TestDefaultStallTimeoutReclaimsBorrowedCredits(t *testing.T) {
 		checkErr(t, flags.Parse(nil))
 		checkErr(t, opts.Validate())
 		b := opts.Budget()
-		tun := New(b, false, nil, nil, func() {})
+		tun := New(b, false, "test-peer", nil, nil, func() {})
 		defer tun.Close()
 		block := make(chan struct{})
 		defer close(block)
@@ -135,7 +245,7 @@ func TestFlowStallTimeout(t *testing.T) {
 		opts.AddFlags(flags)
 		checkErr(t, flags.Parse([]string{"--flow-stall-timeout=5s"}))
 		checkErr(t, opts.Validate())
-		tun := New(opts.Budget(), false, nil, nil, func() {})
+		tun := New(opts.Budget(), false, "test-peer", nil, nil, func() {})
 		defer tun.Close()
 		deliver := make(chan struct{})
 		defer close(deliver)
@@ -223,7 +333,7 @@ func TestRemoteCloseWhileAwaitingDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := Options{Enabled: true}.Budget()
 		wire := make(capture, 1)
-		tx := New(b, true, wire, nil, func() {})
+		tx := New(b, true, "test-peer", wire, nil, func() {})
 		defer tx.Close()
 		ended := make(chan error, 1)
 		if err := tx.Open(1, true, nil, func(err error, _ uint64) { ended <- err }); err != nil {
@@ -281,7 +391,7 @@ func TestDualEndpointEOFWhileWriteCompletes(t *testing.T) {
 		opts := Options{Enabled: true}
 		wire := make(capture, 1)
 		tx := testTunnel(t, opts.Budget(), wire)
-		rx := New(opts.Budget(), true, nil, nil, func() {})
+		rx := New(opts.Budget(), true, "test-peer", nil, nil, func() {})
 		defer rx.Close()
 		written := make(chan struct{})
 		ended := make(chan error, 1)
@@ -553,7 +663,7 @@ func TestDualAdaptiveRead(t *testing.T) {
 
 func TestDualAdaptiveFrameRequiresSharedCredit(t *testing.T) {
 	b := Options{Enabled: true}.Budget()
-	rx := New(b, false, nil, nil, func() {})
+	rx := New(b, false, "test-peer", nil, nil, func() {})
 	defer rx.Close()
 	checkErr(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { return nil }, func(error, uint64) {}))
 	if rx.receive(&pb.Data{
@@ -570,7 +680,7 @@ func TestDualPrivateProgressWithSharedSlotsPinned(t *testing.T) {
 		opts := Options{Enabled: true}
 		wire := make(capture, 2)
 		tx := testTunnel(t, opts.Budget(), wire)
-		rx := New(opts.Budget(), true, nil, nil, func() {})
+		rx := New(opts.Budget(), true, "test-peer", nil, nil, func() {})
 		defer rx.Close()
 		rx.budget.sharedLimit = 1
 		gate := make(chan struct{})
@@ -618,8 +728,8 @@ func TestDualPrivateProgressWithSharedSlotsPinned(t *testing.T) {
 func TestDualWindowsBorrowAcrossTunnels(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := Options{Enabled: true, MemoryBytes: 1 << 20}.Budget()
-		first := New(b, true, nil, nil, func() {})
-		second := New(b, true, nil, nil, func() {})
+		first := New(b, true, "test-peer", nil, nil, func() {})
+		second := New(b, true, "test-peer", nil, nil, func() {})
 		defer first.Close()
 		defer second.Close()
 		open := func(tun *Tunnel, id int64) error {
@@ -663,7 +773,7 @@ func TestDualDemotionKeepsInFlightData(t *testing.T) {
 		opts := Options{Enabled: true}
 		wire := make(capture, 16)
 		tx := testTunnel(t, opts.Budget(), wire)
-		rx := New(opts.Budget(), false, nil, nil, func() {})
+		rx := New(opts.Budget(), false, "test-peer", nil, nil, func() {})
 		defer rx.Close()
 		read := make(chan struct{})
 		var delivered []byte
@@ -742,9 +852,9 @@ func TestDualUnfairAggregateLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		opts := Options{Enabled: true}
 		wire := make(capture, 1)
-		tx := New(opts.Budget(), true, wire, nil, func() {})
+		tx := New(opts.Budget(), true, "test-peer", wire, nil, func() {})
 		defer tx.Close()
-		rx := New(opts.Budget(), false, nil, func(p *pb.Packet) error {
+		rx := New(opts.Budget(), false, "test-peer", nil, func(p *pb.Packet) error {
 			if !tx.Handle(p.GetFlowControl()) {
 				t.Error("invalid delivery batch")
 			}
@@ -833,8 +943,10 @@ func TestDualUnfairAggregateLimit(t *testing.T) {
 func TestDualGradualRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := Options{Enabled: true}.Budget()
-		rx := New(b, false, nil, nil, func() {})
+		rx := New(b, false, "test-peer", nil, nil, func() {})
 		defer rx.Close()
+		before := testutil.ToFloat64(windowEvents.WithLabelValues("server", "test-peer", "demoted"))
+		beforeProbe := testutil.ToFloat64(windowEvents.WithLabelValues("server", "test-peer", "probe_started"))
 		gate := make(chan struct{})
 		checkErr(t, rx.Open(1, true, func([]byte, <-chan struct{}) error { <-gate; return nil }, func(error, uint64) {}))
 		var seq uint64
@@ -850,6 +962,8 @@ func TestDualGradualRecovery(t *testing.T) {
 		if !dualFeedback(rx).Deliveries[0].Demoted {
 			t.Fatal("expected dualFeedback(rx).Deliveries[0].Demoted to be true")
 		}
+		checkValue(t, testutil.ToFloat64(windowEvents.WithLabelValues("server", "test-peer", "demoted")), before+1)
+		checkValue(t, testutil.ToFloat64(demotedFlows.WithLabelValues("server", "test-peer")), float64(1))
 		close(gate)
 		synctest.Wait()
 		for i := range 4 {
@@ -881,6 +995,8 @@ func TestDualGradualRecovery(t *testing.T) {
 		burst(4, 8)
 		burst(8, 12)
 		burst(4, 12) // No backlog, but no throughput gain: keep the current limit.
+		checkValue(t, testutil.ToFloat64(windowEvents.WithLabelValues("server", "test-peer", "probe_started")), beforeProbe+1)
+		checkValue(t, testutil.ToFloat64(demotedFlows.WithLabelValues("server", "test-peer")), float64(0))
 	})
 }
 
@@ -889,7 +1005,7 @@ func TestDualThrottledReaderKeepsSmallWindow(t *testing.T) {
 		b := Options{Enabled: true}.Budget()
 		wire := make(capture, 2)
 		tx := testTunnel(t, b, wire)
-		rx := New(b, false, nil, nil, func() {})
+		rx := New(b, false, "test-peer", nil, nil, func() {})
 		defer rx.Close()
 		permit := make(chan struct{})
 		defer close(permit)
@@ -951,7 +1067,7 @@ func TestDualThrottledReaderKeepsSmallWindow(t *testing.T) {
 func TestDualAbortAndLateDataReleaseOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := Options{Enabled: true}.Budget()
-		rx := New(b, false, nil, nil, func() {})
+		rx := New(b, false, "test-peer", nil, nil, func() {})
 		defer rx.Close()
 		gate := make(chan struct{})
 		defer close(gate)

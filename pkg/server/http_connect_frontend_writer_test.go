@@ -607,7 +607,7 @@ func TestHTTPConnectWriterFullQueueMetricAfterConcurrentUpdates(t *testing.T) {
 	h := &httpConnectStream{writeCh: make(chan *client.Packet, 1)}
 	pkt := dataPkt(1, []byte("data"))
 	h.writeCh <- pkt
-	h.writeMetrics.update(h.writeCh)
+	updateFrontendQueue(&h.writeMetrics, h.writeCh)
 	defer h.writeMetrics.stop()
 	consume, produce := make(chan struct{}), make(chan struct{})
 	done := make(chan struct{}, 2)
@@ -615,14 +615,14 @@ func TestHTTPConnectWriterFullQueueMetricAfterConcurrentUpdates(t *testing.T) {
 	wg.Go(func() {
 		for range consume {
 			<-h.writeCh
-			h.writeMetrics.update(h.writeCh)
+			updateFrontendQueue(&h.writeMetrics, h.writeCh)
 			done <- struct{}{}
 		}
 	})
 	wg.Go(func() {
 		for range produce {
 			h.writeCh <- pkt
-			h.writeMetrics.update(h.writeCh)
+			updateFrontendQueue(&h.writeMetrics, h.writeCh)
 			done <- struct{}{}
 		}
 	})

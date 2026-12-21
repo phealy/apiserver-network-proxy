@@ -252,3 +252,20 @@ func TestValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestDualCreditFlags(t *testing.T) {
+	opts := NewGrpcProxyAgentOptions()
+	flags := opts.Flags()
+	if err := flags.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if opts.DualCredit.Budget() == nil {
+		t.Fatal("expected credit-based transport by default")
+	}
+	if err := flags.Parse([]string{"--credit-based-transport=false"}); err != nil {
+		t.Fatal(err)
+	}
+	if opts.DualCredit.Budget() != nil {
+		t.Fatal("disabled transport still has a budget")
+	}
+}

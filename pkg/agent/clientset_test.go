@@ -42,6 +42,7 @@ func (f *FakeServerCounter) Count() int {
 
 // blockingServer answers the Connect headers and then holds the stream open.
 type blockingServer struct {
+	agent.UnimplementedAgentServiceServer
 	serverID string
 	connects atomic.Int32
 }

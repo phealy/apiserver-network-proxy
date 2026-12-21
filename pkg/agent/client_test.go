@@ -667,7 +667,9 @@ func TestConnect_Client_InvalidTokenPath(t *testing.T) {
 	}
 }
 
-type fakeServer struct{}
+type fakeServer struct {
+	agent.UnimplementedAgentServiceServer
+}
 
 func (fakeServer) Connect(stream agent.AgentService_ConnectServer) error {
 	h := metadata.Pairs(header.ServerID, "", header.ServerCount, "0")
@@ -711,7 +713,9 @@ func TestConnect_Client_HeaderTimeout(t *testing.T) {
 }
 
 // silentServer never sends stream headers.
-type silentServer struct{}
+type silentServer struct {
+	agent.UnimplementedAgentServiceServer
+}
 
 func (silentServer) Connect(stream agent.AgentService_ConnectServer) error {
 	<-stream.Context().Done()

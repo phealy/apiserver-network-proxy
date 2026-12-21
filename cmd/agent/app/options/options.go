@@ -33,6 +33,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"sigs.k8s.io/apiserver-network-proxy/pkg/agent"
+	"sigs.k8s.io/apiserver-network-proxy/pkg/dualcredit"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/util"
 	"sigs.k8s.io/apiserver-network-proxy/proto/header"
 )
@@ -90,6 +91,7 @@ type GrpcProxyAgentOptions struct {
 
 	SyncForever    bool
 	XfrChannelSize int
+	DualCredit     dualcredit.Options
 
 	// Enables updating the server count by counting the number of valid leases
 	// matching the selector.
@@ -123,12 +125,14 @@ func (o *GrpcProxyAgentOptions) ClientSetConfig(dialOptions ...grpc.DialOption) 
 		SyncForever:             o.SyncForever,
 		CountServerLeases:       o.CountServerLeases,
 		XfrChannelSize:          o.XfrChannelSize,
+		DualCreditBudget:        o.DualCredit.Budget(),
 		ServerCountSource:       o.ServerCountSource,
 	}
 }
 
 func (o *GrpcProxyAgentOptions) Flags() *pflag.FlagSet {
 	flags := pflag.NewFlagSet("proxy-agent", pflag.ContinueOnError)
+	o.DualCredit.AddFlags(flags)
 	flags.StringVar(&o.AgentCert, "agent-cert", o.AgentCert, "If non-empty secure communication with this cert.")
 	flags.StringVar(&o.AgentKey, "agent-key", o.AgentKey, "If non-empty secure communication with this key.")
 	flags.StringVar(&o.CaCert, "ca-cert", o.CaCert, "If non-empty the CAs we use to validate clients.")
@@ -200,6 +204,9 @@ func (o *GrpcProxyAgentOptions) Print() {
 }
 
 func (o *GrpcProxyAgentOptions) Validate() error {
+	if err := o.DualCredit.Validate(); err != nil {
+		return err
+	}
 	if o.AgentKey != "" {
 		if _, err := os.Stat(o.AgentKey); os.IsNotExist(err) {
 			return fmt.Errorf("error checking agent key %s, got %v", o.AgentKey, err)
@@ -311,6 +318,7 @@ func NewGrpcProxyAgentOptions() *GrpcProxyAgentOptions {
 		ServiceAccountTokenPath:   "",
 		WarnOnChannelLimit:        false,
 		SyncForever:               false,
+		DualCredit:                dualcredit.NewOptions(),
 		XfrChannelSize:            150,
 		CountServerLeases:         false,
 		LeaseNamespace:            "kube-system",

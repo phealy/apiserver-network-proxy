@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/klog/v2"
 
+	"sigs.k8s.io/apiserver-network-proxy/pkg/dualcredit"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server/proxystrategies"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/util"
@@ -123,6 +124,7 @@ type ProxyRunOptions struct {
 	TLSGroups                []string
 	XfrChannelSize           int
 	FrontendWriteChannelSize int
+	DualCredit               dualcredit.Options
 
 	// Lease controller configuration
 	EnableLeaseController bool
@@ -142,6 +144,7 @@ type ProxyRunOptions struct {
 
 func (o *ProxyRunOptions) Flags() *pflag.FlagSet {
 	flags := pflag.NewFlagSet("proxy-server", pflag.ContinueOnError)
+	o.DualCredit.AddFlags(flags)
 	flags.StringVar(&o.ServerCert, "server-cert", o.ServerCert, "If non-empty secure communication with this cert.")
 	flags.StringVar(&o.ServerKey, "server-key", o.ServerKey, "If non-empty secure communication with this key.")
 	flags.StringVar(&o.ServerCaCert, "server-ca-cert", o.ServerCaCert, "If non-empty the CA we use to validate KAS clients.")
@@ -238,6 +241,9 @@ func (o *ProxyRunOptions) Print() {
 }
 
 func (o *ProxyRunOptions) Validate() error {
+	if err := o.DualCredit.Validate(); err != nil {
+		return err
+	}
 	if o.ServerKey != "" {
 		if _, err := os.Stat(o.ServerKey); os.IsNotExist(err) {
 			return fmt.Errorf("error checking server key %s, got %v", o.ServerKey, err)
@@ -473,6 +479,7 @@ func NewProxyRunOptions() *ProxyRunOptions {
 		CipherSuites:              make([]string, 0),
 		TLSMinVersion:             "",
 		TLSGroups:                 make([]string, 0),
+		DualCredit:                dualcredit.NewOptions(),
 		XfrChannelSize:            10,
 		FrontendWriteChannelSize:  10,
 		EnableLeaseController:     false,

@@ -49,7 +49,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	AgentService_Connect_FullMethodName = "/AgentService/Connect"
+	AgentService_Connect_FullMethodName     = "/AgentService/Connect"
+	AgentService_ConnectData_FullMethodName = "/AgentService/ConnectData"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -58,6 +59,7 @@ const (
 type AgentServiceClient interface {
 	// Agent Identifier?
 	Connect(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[client.Packet, client.Packet], error)
+	ConnectData(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[client.Data, client.Data], error)
 }
 
 type agentServiceClient struct {
@@ -81,12 +83,26 @@ func (c *agentServiceClient) Connect(ctx context.Context, opts ...grpc.CallOptio
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AgentService_ConnectClient = grpc.BidiStreamingClient[client.Packet, client.Packet]
 
+func (c *agentServiceClient) ConnectData(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[client.Data, client.Data], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AgentService_ServiceDesc.Streams[1], AgentService_ConnectData_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[client.Data, client.Data]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_ConnectDataClient = grpc.BidiStreamingClient[client.Data, client.Data]
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations should embed UnimplementedAgentServiceServer
 // for forward compatibility.
 type AgentServiceServer interface {
 	// Agent Identifier?
 	Connect(grpc.BidiStreamingServer[client.Packet, client.Packet]) error
+	ConnectData(grpc.BidiStreamingServer[client.Data, client.Data]) error
 }
 
 // UnimplementedAgentServiceServer should be embedded to have
@@ -98,6 +114,9 @@ type UnimplementedAgentServiceServer struct{}
 
 func (UnimplementedAgentServiceServer) Connect(grpc.BidiStreamingServer[client.Packet, client.Packet]) error {
 	return status.Error(codes.Unimplemented, "method Connect not implemented")
+}
+func (UnimplementedAgentServiceServer) ConnectData(grpc.BidiStreamingServer[client.Data, client.Data]) error {
+	return status.Error(codes.Unimplemented, "method ConnectData not implemented")
 }
 func (UnimplementedAgentServiceServer) testEmbeddedByValue() {}
 
@@ -126,6 +145,13 @@ func _AgentService_Connect_Handler(srv interface{}, stream grpc.ServerStream) er
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AgentService_ConnectServer = grpc.BidiStreamingServer[client.Packet, client.Packet]
 
+func _AgentService_ConnectData_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(AgentServiceServer).ConnectData(&grpc.GenericServerStream[client.Data, client.Data]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_ConnectDataServer = grpc.BidiStreamingServer[client.Data, client.Data]
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -137,6 +163,12 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Connect",
 			Handler:       _AgentService_Connect_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "ConnectData",
+			Handler:       _AgentService_ConnectData_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
 		},

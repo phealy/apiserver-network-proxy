@@ -43,6 +43,7 @@ type dualWindow struct {
 	idle, flush                    *time.Timer
 	dirty                          list.List
 	ready                          bool
+	echo                           uint64
 }
 
 type dualReceiver struct {
@@ -126,6 +127,10 @@ func (t *Tunnel) refillDual(target uint64) {
 		return
 	}
 	n := t.budget.borrow(target-w.available, 1)
+	if n < target-w.available {
+		side, peer := t.metricLabels()
+		creditShortfalls.WithLabelValues(side, peer).Inc()
+	}
 	if n != 0 {
 		w.available += n
 		w.granted += n
@@ -263,6 +268,7 @@ func (t *Tunnel) sampleDual(f *flow) {
 	}
 	r := &f.rx
 	previous := r.windowSlots
+	wasStopped := r.stopped
 	if r.stopped {
 		// An empty backlog under one private slot only warrants a small probe.
 		if r.written > 0 && r.occupied == 0 {
@@ -313,6 +319,26 @@ func (t *Tunnel) sampleDual(f *flow) {
 		}
 	}
 	if r.windowSlots != previous {
+		side, peer := t.metricLabels()
+		switch {
+		case !wasStopped && r.stopped && previous < initialDualSlots:
+			demotedFlows.WithLabelValues(side, peer).Inc()
+			t.observeWindow("probe_failed", r.windowSlots)
+		case !wasStopped && r.stopped:
+			demotedFlows.WithLabelValues(side, peer).Inc()
+			t.observeWindow("demoted", r.windowSlots)
+		case wasStopped && !r.stopped:
+			demotedFlows.WithLabelValues(side, peer).Dec()
+			t.observeWindow("probe_started", r.windowSlots)
+		case r.windowSlots > previous && previous < initialDualSlots:
+			t.observeWindow("probe_grew", r.windowSlots)
+		case r.windowSlots < previous && previous < initialDualSlots:
+			t.observeWindow("probe_shrank", r.windowSlots)
+		case r.windowSlots > previous:
+			t.observeWindow("bulk_grew", r.windowSlots)
+		default:
+			t.observeWindow("bulk_shrank", r.windowSlots)
+		}
 		t.queueDual(f)
 		if !r.stopped && previous < initialDualSlots && r.windowSlots > previous {
 			t.refillDual(r.windowSlots)
@@ -355,7 +381,8 @@ func (t *Tunnel) queueDual(f *flow) {
 
 func (t *Tunnel) nextDual() *pb.FlowControl {
 	w := &t.dual
-	c := &pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, GrantTotal: w.granted, ReturnedTotal: w.surrendered}
+	c := &pb.FlowControl{Kind: pb.FlowControl_DUAL_CREDIT, GrantTotal: w.granted, ReturnedTotal: w.surrendered, EchoSentAtUnixNano: w.echo}
+	w.echo = 0
 	for w.dirty.Len() > 0 && len(c.Deliveries) < dualBatchSize {
 		f := w.dirty.Remove(w.dirty.Front()).(*flow)
 		f.rx.update = nil

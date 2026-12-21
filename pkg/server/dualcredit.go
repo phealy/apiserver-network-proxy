@@ -71,7 +71,7 @@ func (s *ProxyServer) negotiate(b *Backend, h metadata.MD) error {
 		return errors.New("dual-credit pairing timed out")
 	case data := <-p.data:
 		b.tunnelID = id
-		b.flow = dualcredit.New(s.DualCreditBudget, false, data, func(pkt *client.Packet) error { return b.sendControl(ctx, pkt) }, b.Retire)
+		b.flow = dualcredit.New(s.DualCreditBudget, false, b.GetAgentID(), data, func(pkt *client.Packet) error { return b.sendControl(ctx, pkt) }, b.Retire)
 		return nil
 	}
 }

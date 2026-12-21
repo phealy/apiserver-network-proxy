@@ -846,8 +846,11 @@ type FlowControl struct {
 	GrantTotal    uint64                 `protobuf:"varint,3,opt,name=grantTotal,proto3" json:"grantTotal,omitempty"`
 	Deliveries    []*Delivery            `protobuf:"bytes,4,rep,name=deliveries,proto3" json:"deliveries,omitempty"`
 	ReturnedTotal uint64                 `protobuf:"varint,5,opt,name=returnedTotal,proto3" json:"returnedTotal,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Sender's timestamp, echoed by the peer without interpreting its clock.
+	SentAtUnixNano     uint64 `protobuf:"varint,6,opt,name=sentAtUnixNano,proto3" json:"sentAtUnixNano,omitempty"`
+	EchoSentAtUnixNano uint64 `protobuf:"varint,7,opt,name=echoSentAtUnixNano,proto3" json:"echoSentAtUnixNano,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *FlowControl) Reset() {
@@ -915,6 +918,20 @@ func (x *FlowControl) GetReturnedTotal() uint64 {
 	return 0
 }
 
+func (x *FlowControl) GetSentAtUnixNano() uint64 {
+	if x != nil {
+		return x.SentAtUnixNano
+	}
+	return 0
+}
+
+func (x *FlowControl) GetEchoSentAtUnixNano() uint64 {
+	if x != nil {
+		return x.EchoSentAtUnixNano
+	}
+	return 0
+}
+
 var File_konnectivity_client_proto_client_client_proto protoreflect.FileDescriptor
 
 const file_konnectivity_client_proto_client_client_proto_rawDesc = "" +
@@ -966,7 +983,7 @@ const file_konnectivity_client_proto_client_client_proto_rawDesc = "" +
 	"\x0edeliveredSlots\x18\x02 \x01(\x04R\x0edeliveredSlots\x12\x18\n" +
 	"\ademoted\x18\x03 \x01(\bR\ademoted\x12$\n" +
 	"\rdrainSequence\x18\x04 \x01(\x04R\rdrainSequence\x12 \n" +
-	"\vwindowSlots\x18\x05 \x01(\x04R\vwindowSlots\"\xf4\x01\n" +
+	"\vwindowSlots\x18\x05 \x01(\x04R\vwindowSlots\"\xcc\x02\n" +
 	"\vFlowControl\x12%\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x11.FlowControl.KindR\x04kind\x12\x1c\n" +
 	"\tconnectID\x18\x02 \x01(\x03R\tconnectID\x12\x1e\n" +
@@ -976,7 +993,9 @@ const file_konnectivity_client_proto_client_client_proto_rawDesc = "" +
 	"\n" +
 	"deliveries\x18\x04 \x03(\v2\t.DeliveryR\n" +
 	"deliveries\x12$\n" +
-	"\rreturnedTotal\x18\x05 \x01(\x04R\rreturnedTotal\"/\n" +
+	"\rreturnedTotal\x18\x05 \x01(\x04R\rreturnedTotal\x12&\n" +
+	"\x0esentAtUnixNano\x18\x06 \x01(\x04R\x0esentAtUnixNano\x12.\n" +
+	"\x12echoSentAtUnixNano\x18\a \x01(\x04R\x12echoSentAtUnixNano\"/\n" +
 	"\x04Kind\x12\v\n" +
 	"\aINVALID\x10\x00\x12\t\n" +
 	"\x05READY\x10\x01\x12\x0f\n" +

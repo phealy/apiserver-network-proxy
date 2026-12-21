@@ -135,4 +135,7 @@ message FlowControl {
     uint64 grantTotal = 3;
     repeated Delivery deliveries = 4;
     uint64 returnedTotal = 5;
+    // Sender's timestamp, echoed by the peer without interpreting its clock.
+    uint64 sentAtUnixNano = 6;
+    uint64 echoSentAtUnixNano = 7;
 }

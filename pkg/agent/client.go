@@ -18,6 +18,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -38,11 +39,19 @@ import (
 	commonmetrics "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/pkg/common/metrics"
 	"sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/agent/metrics"
+	"sigs.k8s.io/apiserver-network-proxy/pkg/dualcredit"
 	"sigs.k8s.io/apiserver-network-proxy/proto/agent"
 	"sigs.k8s.io/apiserver-network-proxy/proto/header"
 )
 
 const dialTimeout = 5 * time.Second
+
+func dialFailureReason(err error) metrics.DialFailureReason {
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return metrics.DialFailureTimeout
+	}
+	return metrics.DialFailureUnknown
+}
 
 // endpointConn tracks a connection from agent to node network.
 type endpointConn struct {
@@ -136,6 +145,7 @@ func newConnectionManager() *connectionManager {
 // a stream connection from which it sends and receives network traffic.
 type Client struct {
 	nextConnID int64
+	flow       *dualcredit.Tunnel
 
 	connManager *connectionManager
 
@@ -210,6 +220,9 @@ func (a *Client) Connect() (int, error) {
 			return 0, err
 		}
 	}
+	if a.cs != nil && a.cs.dualCreditBudget != nil {
+		ctx = metadata.AppendToOutgoingContext(ctx, header.FlowProtocol, header.DualCredit)
+	}
 	stream, err := agent.NewAgentServiceClient(conn).Connect(ctx)
 	if err != nil {
 		conn.Close() /* #nosec G104 */
@@ -238,6 +251,10 @@ func (a *Client) Connect() (int, error) {
 	a.conn = conn
 	a.stream = stream
 	a.serverID = serverID
+	if err := a.pair(ctx); err != nil {
+		conn.Close()
+		return 0, err
+	}
 	klog.V(2).InfoS("Connect to server", "serverID", serverID)
 	return serverCount, nil
 }
@@ -343,6 +360,10 @@ func (a *Client) initializeAuthContext(ctx context.Context) (context.Context, er
 // streaming data and close the connection.
 func (a *Client) Serve() {
 	defer a.cs.removeClient(a)
+	if a.flow != nil {
+		defer a.flow.Close()
+		go a.flow.Run()
+	}
 	defer func() {
 		// close all of conns with remote when Client exits
 		for _, eConn := range a.connManager.List() {
@@ -395,6 +416,12 @@ func (a *Client) Serve() {
 		}
 
 		klog.V(5).InfoS("[tracing] recv packet", "type", pkt.Type)
+		if a.flow != nil {
+			if !a.dualCreditControl(pkt) {
+				return
+			}
+			continue
+		}
 		switch pkt.Type {
 		case client.PacketType_DIAL_REQ:
 			dialReq := pkt.GetDialRequest()
@@ -471,11 +498,7 @@ func (a *Client) Serve() {
 				start := time.Now()
 				conn, err := net.DialTimeout(dialReq.Protocol, dialReq.Address, dialTimeout)
 				if err != nil {
-					reason := metrics.DialFailureUnknown
-					if neterr, ok := err.(net.Error); ok && neterr.Timeout() {
-						reason = metrics.DialFailureTimeout
-					}
-					metrics.Metrics.ObserveDialFailure(reason)
+					metrics.Metrics.ObserveDialFailure(dialFailureReason(err))
 					// Do not log agent errors for remote unavailable.
 					klog.V(1).InfoS("error dialing backend", "error", err, "dialID", dialReq.Random, "connectionID", connID, "dialAddress", dialReq.Address)
 					dialResp.GetDialResponse().Error = err.Error()

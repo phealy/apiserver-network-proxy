@@ -17,7 +17,10 @@ limitations under the License.
 package server
 
 import (
+	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"k8s.io/klog/v2"
 
@@ -37,7 +40,7 @@ type grpcFrontendStream struct {
 	client.ProxyService_ProxyServer
 
 	// writeCh is never closed, so stop can race with Send.
-	writeCh      chan *client.Packet
+	writeCh      chan frontendWrite
 	closed       chan struct{}
 	stopOnce     sync.Once
 	writerDone   chan struct{}
@@ -45,6 +48,41 @@ type grpcFrontendStream struct {
 }
 
 var _ ProxyStream = &grpcFrontendStream{}
+
+type frontendWrite struct {
+	packet   *client.Packet
+	delivery *frontendDelivery
+}
+
+type frontendDelivery struct {
+	packet  atomic.Pointer[client.Packet]
+	written chan struct{}
+	stopped <-chan struct{}
+}
+
+func (g *grpcFrontendStream) sendAndWait(c *ProxyClientConnection, pkt *client.Packet, stopped <-chan struct{}) error {
+	// Enqueue directly: another flow can hold the frontend send lock while
+	// waiting for space. Only the writer calls the underlying gRPC Send.
+	d := &frontendDelivery{written: make(chan struct{}), stopped: stopped}
+	d.packet.Store(pkt)
+	defer d.packet.Store(nil)
+	start := time.Now()
+	metrics.Metrics.ObservePacket(commonmetrics.SegmentToClient, pkt.Type)
+	err := enqueueFrontendWrite(g.writeCh, g.closed, stopped, &g.writeMetrics, frontendWrite{delivery: d}, "packetType", pkt.Type)
+	metrics.Metrics.ObserveFrontendWriteLatency(time.Since(start))
+	if err != nil {
+		metrics.Metrics.ObserveStreamError(commonmetrics.SegmentToClient, err, pkt.Type)
+		return err
+	}
+	select {
+	case <-d.written:
+		return nil
+	case <-stopped:
+	case <-g.closed:
+	case <-c.backend.Done():
+	}
+	return net.ErrClosed
+}
 
 // newGRPCFrontendStream starts the writer for stream. A negative queueSize
 // selects the default. The caller must call drain before the handler returns.
@@ -54,7 +92,7 @@ func newGRPCFrontendStream(stream client.ProxyService_ProxyServer, queueSize int
 	}
 	g := &grpcFrontendStream{
 		ProxyService_ProxyServer: stream,
-		writeCh:                  make(chan *client.Packet, queueSize),
+		writeCh:                  make(chan frontendWrite, queueSize),
 		closed:                   make(chan struct{}),
 		writerDone:               make(chan struct{}),
 	}
@@ -64,7 +102,7 @@ func newGRPCFrontendStream(stream client.ProxyService_ProxyServer, queueSize int
 
 // Send queues pkt for the writer. It blocks while the queue is full.
 func (g *grpcFrontendStream) Send(pkt *client.Packet) error {
-	return enqueueFrontendWrite(g.writeCh, g.closed, &g.writeMetrics, pkt, "packetType", pkt.Type)
+	return enqueueFrontendWrite(g.writeCh, g.closed, nil, &g.writeMetrics, frontendWrite{packet: pkt}, "packetType", pkt.Type)
 }
 
 func (g *grpcFrontendStream) serveFrontendWrites() {
@@ -79,8 +117,20 @@ func (g *grpcFrontendStream) serveFrontendWrites() {
 		}
 
 		select {
-		case pkt := <-g.writeCh:
-			g.writeMetrics.update(g.writeCh)
+		case w := <-g.writeCh:
+			updateFrontendQueue(&g.writeMetrics, g.writeCh)
+			pkt := w.packet
+			if d := w.delivery; d != nil {
+				pkt = d.packet.Swap(nil)
+				if pkt == nil {
+					continue
+				}
+				select {
+				case <-d.stopped:
+					continue
+				default:
+				}
+			}
 			if pkt == nil { // queued by drain
 				return
 			}
@@ -90,6 +140,9 @@ func (g *grpcFrontendStream) serveFrontendWrites() {
 					klog.ErrorS(err, "Queued send to gRPC frontend failed", "packetType", pkt.Type)
 				}
 				return
+			}
+			if w.delivery != nil {
+				close(w.delivery.written)
 			}
 		case <-g.closed:
 			return
@@ -113,8 +166,8 @@ func (g *grpcFrontendStream) isClosed() bool {
 func (g *grpcFrontendStream) drain() {
 	done := g.Context().Done()
 	select {
-	case g.writeCh <- nil:
-		g.writeMetrics.update(g.writeCh)
+	case g.writeCh <- frontendWrite{}:
+		updateFrontendQueue(&g.writeMetrics, g.writeCh)
 		select {
 		case <-g.writerDone:
 		case <-done:

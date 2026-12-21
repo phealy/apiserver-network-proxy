@@ -31,6 +31,7 @@ import (
 
 	commonmetrics "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/pkg/common/metrics"
 	client "sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client"
+	"sigs.k8s.io/apiserver-network-proxy/pkg/dualcredit"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server/metrics"
 	"sigs.k8s.io/apiserver-network-proxy/pkg/server/proxystrategies"
 	"sigs.k8s.io/apiserver-network-proxy/proto/header"
@@ -55,6 +56,8 @@ type AgentStream interface {
 // It wraps an AgentStream, provides synchronization and emits common stream
 // metrics.
 type Backend struct {
+	tunnelID   string
+	flow       *dualcredit.Tunnel
 	sendLock   chan struct{}
 	recvLock   sync.Mutex
 	retireOnce sync.Once
@@ -180,6 +183,23 @@ func (b *Backend) unlockSend() {
 }
 
 func (b *Backend) SendContext(ctx context.Context, p *client.Packet) error {
+	if b.flow != nil {
+		switch p.Type {
+		case client.PacketType_DATA:
+			return b.flow.Write(ctx, p.GetData().ConnectID, p.GetData().Data)
+		case client.PacketType_CLOSE_REQ:
+			id := p.GetCloseRequest().ConnectID
+			if b.flow.Abort(id, context.Canceled) {
+				return nil
+			}
+			p = newCloseRequestPacket(id)
+			p.GetCloseRequest().Abort = true
+		}
+	}
+	return b.sendControl(ctx, p)
+}
+
+func (b *Backend) sendControl(ctx context.Context, p *client.Packet) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -262,6 +282,15 @@ func (b *Backend) Context() context.Context {
 }
 
 func (b *Backend) GetAgentID() string {
+	return b.id
+}
+
+// Replacement tunnels from the same agent can reuse connection IDs while
+// the old tunnel is still draining.
+func (b *Backend) connectionKey() string {
+	if b.tunnelID != "" {
+		return b.tunnelID
+	}
 	return b.id
 }
 
